@@ -98,7 +98,7 @@ def interrupt(*_):
 
 
 signal.signal(signal.SIGTERM, interrupt)
-with tempfile.TemporaryDirectory(prefix="pd-pw-", dir=os.getenv("PAPER_DROP_TEST_TMPDIR")) as tmp:
+with tempfile.TemporaryDirectory(prefix="pd-pw-", dir=os.getenv("PAPERDROP_TEST_TMPDIR")) as tmp:
     runtime = Path(tmp)
     for key in ("PIPEWIRE_CONFIG_DIR", "WIREPLUMBER_CONFIG_DIR", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR", "PULSE_SERVER"):
         os.environ.pop(key, None)

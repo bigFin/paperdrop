@@ -1,4 +1,4 @@
-//! Pure Zig `.milk` preset parser and "DNA" splicer for paper-drop.
+//! Pure Zig `.milk` preset parser and "DNA" splicer for paperdrop.
 //!
 //! A MilkDrop preset is a line-based INI document: a few header lines
 //! (`MILKDROP_PRESET_VERSION=...`, `PSVERSION=...`, `PSVERSION_WARP=...`,
@@ -17,7 +17,7 @@
 //!
 //! `parse` splits one preset into those four lists without copying the line
 //! text; `splice` re-assembles a new, valid preset out of four parsed presets.
-//! This is the core of paper-drop's preset mashup feature.
+//! This is the core of paperdrop's preset mashup feature.
 
 const std = @import("std");
 
@@ -846,7 +846,7 @@ test "sparse stage metadata and orphan lines do not activate shaders" {
 
 test "parse: comment lines and odd spacing are handled" {
     var dna = try parse(testing.allocator,
-        \\# exported by paper-drop
+        \\# exported by paperdrop
         \\; hash comment
         \\// slash comment
         \\[preset00]

@@ -22,7 +22,7 @@ jobs:
       - name: Disable AppArmor unprivileged userns restriction
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Build paper-drop
+      - name: Build paperdrop
         run: nix build .
 
       - name: Run Nix flake checks

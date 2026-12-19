@@ -5,7 +5,7 @@ const effects = @import("effects.zig");
 const audio = @import("audio.zig");
 
 pub const usage =
-    \\paper-drop [--output NAME] [--fps 1..240] [--screensaver [--dismiss-on-input]]
+    \\paperdrop [--output NAME] [--fps 1..240] [--screensaver [--dismiss-on-input]]
     \\  [--preset PATH | --preset-dir DIR | --mashup MOTION,OVERLAYS,WARP,COMP |
     \\   --mashup-dir DIR [--mashup-seed U64]] [--preset-duration SECONDS]
     \\  [--deck-b PATH] [--blend-mode mix|add|screen|multiply|difference|luma-key|wipe]

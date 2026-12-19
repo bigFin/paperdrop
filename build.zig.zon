@@ -1,6 +1,6 @@
 .{
-    .name = .paper_drop,
-    .fingerprint = 0x86fda435b84664f6,
+    .name = .paperdrop,
+    .fingerprint = 0x6cf9500dc563a6a4,
     .version = "0.1.0",
     .minimum_zig_version = "0.15.2",
     .dependencies = .{

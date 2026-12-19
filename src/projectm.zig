@@ -95,19 +95,19 @@ fn scan(a: std.mem.Allocator, path: []const u8) ![]const [:0]const u8 {
 }
 
 fn bundled(a: std.mem.Allocator) ![]const [:0]const u8 {
-    const override = std.process.getEnvVarOwned(a, "PAPER_DROP_PRESETS_DIR") catch |err| switch (err) {
+    const override = std.process.getEnvVarOwned(a, "PAPERDROP_PRESETS_DIR") catch |err| switch (err) {
         error.EnvironmentVariableNotFound => null,
         else => return err,
     };
     if (override) |path| return scan(a, path) catch |err| {
-        std.log.err("PAPER_DROP_PRESETS_DIR '{s}': {s}", .{ path, @errorName(err) });
+        std.log.err("PAPERDROP_PRESETS_DIR '{s}': {s}", .{ path, @errorName(err) });
         return err;
     };
     const exe = try std.fs.selfExeDirPathAlloc(a);
-    const installed = try std.fs.path.join(a, &.{ exe, "../share/paper-drop/presets" });
+    const installed = try std.fs.path.join(a, &.{ exe, "../share/paperdrop/presets" });
     return scan(a, installed) catch |err| switch (err) {
         error.FileNotFound, error.NoMilkPresets => scan(a, "presets") catch |cwd_err| {
-            std.log.err("no bundled presets found; use --preset, --preset-dir, or PAPER_DROP_PRESETS_DIR", .{});
+            std.log.err("no bundled presets found; use --preset, --preset-dir, or PAPERDROP_PRESETS_DIR", .{});
             return cwd_err;
         },
         else => err,

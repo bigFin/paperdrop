@@ -68,8 +68,8 @@
           '';
           meta.license = licenses.gpl3Only;
           postInstall = ''
-            install -Dm644 -t "$out/share/paper-drop/presets" presets/*.milk
-            install -Dm644 ${./LICENSE} "$out/share/licenses/paper-drop/LICENSE"
+            install -Dm644 -t "$out/share/paperdrop/presets" presets/*.milk
+            install -Dm644 ${./LICENSE} "$out/share/licenses/paperdrop/LICENSE"
           '';
         };
 

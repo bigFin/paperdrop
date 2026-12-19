@@ -186,9 +186,9 @@ def check_mashup_compatibility(root):
 
 
 def check_runtime_faults():
-    shim = os.environ.get("PAPER_DROP_TEST_SHIM")
+    shim = os.environ.get("PAPERDROP_TEST_SHIM")
     if not shim:
-        print("Optional EGL/Wayland fault injection not requested (PAPER_DROP_TEST_SHIM unset)", flush=True)
+        print("Optional EGL/Wayland fault injection not requested (PAPERDROP_TEST_SHIM unset)", flush=True)
         return
     env = dict(os.environ, LD_PRELOAD=shim)
     render("egl-device-fallback", "--preset", presets[0], test_beat=False,
@@ -276,10 +276,10 @@ def exercise(root):
 
 
 signal.signal(signal.SIGTERM, interrupt)
-with tempfile.TemporaryDirectory(prefix="pd-", dir=os.getenv("PAPER_DROP_TEST_TMPDIR")) as tmp:
+with tempfile.TemporaryDirectory(prefix="pd-", dir=os.getenv("PAPERDROP_TEST_TMPDIR")) as tmp:
     root = Path(tmp)
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "I3SOCK",
-                "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR", "PAPER_DROP_PRESETS_DIR"):
+                "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR", "PAPERDROP_PRESETS_DIR"):
         os.environ.pop(key, None)
     os.environ.update(HOME=tmp, XDG_RUNTIME_DIR=tmp, XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp,
                       XDG_STATE_HOME=tmp, XDG_CACHE_HOME=tmp, WLR_BACKENDS="headless",

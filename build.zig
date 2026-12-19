@@ -24,7 +24,7 @@ pub fn build(b: *std.Build) void {
     scanner.generate("wp_viewporter", 1);
 
     const exe = b.addExecutable(.{
-        .name = "paper-drop",
+        .name = "paperdrop",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,

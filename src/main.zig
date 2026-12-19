@@ -14,7 +14,7 @@ pub fn main() !u8 {
     const opts = cli.Options.parse(argv[1..]) catch |err| {
         switch (err) {
             error.Help => try writeAll(posix.STDOUT_FILENO, cli.usage),
-            error.Version => try writeAll(posix.STDOUT_FILENO, "paper-drop 0.1.0\n"),
+            error.Version => try writeAll(posix.STDOUT_FILENO, "paperdrop 0.1.0\n"),
             else => {
                 std.log.err("{s}; see --help", .{@errorName(err)});
                 return 2;

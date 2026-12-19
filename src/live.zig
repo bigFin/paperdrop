@@ -157,7 +157,7 @@ const Output = struct {
             defer region.destroy();
             surface.setInputRegion(region);
         }
-        const layer = try env.shell.?.getLayerSurface(surface, o.proxy, if (opts.screensaver) .overlay else .background, "paper-drop");
+        const layer = try env.shell.?.getLayerSurface(surface, o.proxy, if (opts.screensaver) .overlay else .background, "paperdrop");
         o.layer = layer;
         layer.setListener(*Output, configure, o);
         layer.setExclusiveZone(-1);

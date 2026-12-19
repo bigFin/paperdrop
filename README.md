@@ -1,4 +1,4 @@
-# paper-drop
+# paperdrop
 
 A standalone MilkDrop visualizer for Wayland. It uses Zig 0.15.2,
 libprojectM 4.1.8, and desktop OpenGL 3.3 Core through EGL. Licensed
@@ -8,9 +8,9 @@ GPL-3.0-only.
 
 ~~~sh
 nix build .
-./result/bin/paper-drop --test-beat
-./result/bin/paper-drop --output DP-1 --screensaver --dismiss-on-input --audio
-./result/bin/paper-drop --preset presets/01-everforest-pulse.milk \
+./result/bin/paperdrop --test-beat
+./result/bin/paperdrop --output DP-1 --screensaver --dismiss-on-input --audio
+./result/bin/paperdrop --preset presets/01-everforest-pulse.milk \
   --deck-b presets/02-neon-vortex.milk --blend-mode screen --blend-weight 0.5 \
   --kaleidoscope 4 --hue-shift 45 --test-beat --export-still-png preview.png
 ~~~
@@ -33,8 +33,8 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   be resolved or goes away, the visualizer continues without audio, never with
   a fallback microphone. To record the default source, explicitly opt in with
   `--audio --audio-source mic`.
-- The bundled presets are found via `PAPER_DROP_PRESETS_DIR`, next to the
-  installed program in `../share/paper-drop/presets`, or in `./presets`. A preset
+- The bundled presets are found via `PAPERDROP_PRESETS_DIR`, next to the
+  installed program in `../share/paperdrop/presets`, or in `./presets`. A preset
   directory cycles through sorted `.milk` files every 30 seconds by default.
   Override this with `--preset-duration`. `--preset` fixes Deck A to one file.
 - `--mashup motion.milk,overlays.milk,warp.milk,comp.milk` takes each domain
@@ -56,14 +56,14 @@ nix develop -c zig build test
 nix build .
 nix flake check
 # Requires sway, swaymsg, grim, wtype, ImageMagick, strace and dbus-run-session on PATH.
-dbus-run-session -- python3 tests/verify.py ./result/bin/paper-drop /tmp/opencode/paper-drop-evidence
+dbus-run-session -- python3 tests/verify.py ./result/bin/paperdrop /tmp/opencode/paperdrop-evidence
 ~~~
 
 Optional audio routing check (needs PipeWire and WirePlumber tools on your
 `PATH`). It uses private daemons and virtual nodes, not physical audio devices.
 
 ~~~sh
-dbus-run-session -- python3 tests/verify-pipewire.py ./result/bin/paper-drop
+dbus-run-session -- python3 tests/verify-pipewire.py ./result/bin/paperdrop
 ~~~
 
 The Sway fixture also checks helper lifetime and both audio modes for every
@@ -71,6 +71,6 @@ starter. To exercise the EGL fallback and layer-close races on demand, build
 and enable the fixture-only fault shim:
 
 ~~~sh
-nix develop -c sh -c 'cc -shared -fPIC $(pkg-config --cflags egl wayland-client) -o /tmp/paper-drop-faults.so tests/runtime_faults.c -ldl'
-PAPER_DROP_TEST_SHIM=/tmp/paper-drop-faults.so dbus-run-session -- python3 tests/verify.py ./result/bin/paper-drop /tmp/paper-drop-fault-evidence
+nix develop -c sh -c 'cc -shared -fPIC $(pkg-config --cflags egl wayland-client) -o /tmp/paperdrop-faults.so tests/runtime_faults.c -ldl'
+PAPERDROP_TEST_SHIM=/tmp/paperdrop-faults.so dbus-run-session -- python3 tests/verify.py ./result/bin/paperdrop /tmp/paperdrop-fault-evidence
 ~~~
