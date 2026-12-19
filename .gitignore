@@ -1,0 +1,7 @@
+/.zig-cache/
+/zig-out/
+/result
+/result-*
+/.direnv/
+
+__pycache__/

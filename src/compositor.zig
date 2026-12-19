@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: GPL-3.0-only
+const std = @import("std");
+const Options = @import("cli.zig").Options;
+const pm = @import("projectm.zig");
+const effects = @import("effects.zig");
+const c = @cImport({
+    @cDefine("GL_GLEXT_PROTOTYPES", "1");
+    @cInclude("GL/glcorearb.h");
+    @cInclude("EGL/egl.h");
+    @cInclude("EGL/eglext.h");
+    @cInclude("png.h");
+});
+
+pub const Surface = c.EGLSurface;
+pub const Size = struct { w: i32, h: i32 };
+
+pub const Egl = struct {
+    display: c.EGLDisplay,
+    config: c.EGLConfig,
+    context: c.EGLContext,
+
+    pub fn init(native: ?*anyopaque) !Egl {
+        if (native) |wayland| return initDisplay(c.eglGetPlatformDisplay(c.EGL_PLATFORM_WAYLAND_KHR, wayland, null), c.EGL_WINDOW_BIT);
+        return initDisplay(c.eglGetPlatformDisplay(c.EGL_PLATFORM_SURFACELESS_MESA, null, null), c.EGL_PBUFFER_BIT) catch |err| switch (err) {
+            error.OutOfMemory => err,
+            else => initDevice() catch |device_err| if (device_err == error.NoEglDevice) err else device_err,
+        };
+    }
+
+    fn initDevice() !Egl {
+        const query: c.PFNEGLQUERYDEVICESEXTPROC = @ptrCast(c.eglGetProcAddress("eglQueryDevicesEXT"));
+        const get_display: c.PFNEGLGETPLATFORMDISPLAYEXTPROC = @ptrCast(c.eglGetProcAddress("eglGetPlatformDisplayEXT"));
+        if (query == null or get_display == null) return error.NoEglDevice;
+        var count: c.EGLint = 0;
+        if (query.?(0, null, &count) == 0 or count <= 0) return error.NoEglDevice;
+        const alloc = std.heap.c_allocator;
+        const devices = try alloc.alloc(c.EGLDeviceEXT, @intCast(count));
+        defer alloc.free(devices);
+        if (query.?(count, devices.ptr, &count) == 0) return error.NoEglDevice;
+        for (devices[0..@intCast(count)]) |device| {
+            const display = get_display.?(c.EGL_PLATFORM_DEVICE_EXT, device, null);
+            const egl = initDisplay(display, c.EGL_PBUFFER_BIT) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            std.log.info("headless EGL: using EGL_PLATFORM_DEVICE_EXT", .{});
+            return egl;
+        }
+        return error.NoEglDevice;
+    }
+
+    fn initDisplay(display: c.EGLDisplay, surface_type: c.EGLint) !Egl {
+        if (display == null) return error.NoEglDisplay;
+        if (c.eglInitialize(display, null, null) == 0) return error.EglInit;
+        errdefer _ = c.eglTerminate(display);
+        if (c.eglBindAPI(c.EGL_OPENGL_API) == 0) return error.NoOpenGL;
+        const attrs = [_]i32{
+            c.EGL_SURFACE_TYPE,    surface_type,
+            c.EGL_RENDERABLE_TYPE, c.EGL_OPENGL_BIT,
+            c.EGL_RED_SIZE,        8,
+            c.EGL_GREEN_SIZE,      8,
+            c.EGL_BLUE_SIZE,       8,
+            c.EGL_ALPHA_SIZE,      8,
+            c.EGL_SAMPLE_BUFFERS,  0,
+            c.EGL_NONE,
+        };
+        var count: i32 = 0;
+        if (c.eglChooseConfig(display, &attrs, null, 0, &count) == 0 or count == 0) return error.NoEglConfig;
+        const configs = try std.heap.c_allocator.alloc(c.EGLConfig, @intCast(count));
+        defer std.heap.c_allocator.free(configs);
+        if (c.eglChooseConfig(display, &attrs, configs.ptr, count, &count) == 0) return error.NoEglConfig;
+        var config: c.EGLConfig = null;
+        // EGL size attributes are minimums; blits require the default buffer to be single-sampled.
+        for (configs[0..@intCast(count)]) |cfg| {
+            var samples: i32 = -1;
+            if (c.eglGetConfigAttrib(display, cfg, c.EGL_SAMPLES, &samples) != 0 and samples == 0) {
+                config = cfg;
+                break;
+            }
+        }
+        if (config == null) return error.NoEglConfig;
+        const context = c.eglCreateContext(display, config, null, &[_]i32{
+            c.EGL_CONTEXT_MAJOR_VERSION,       3,                                     c.EGL_CONTEXT_MINOR_VERSION, 3,
+            c.EGL_CONTEXT_OPENGL_PROFILE_MASK, c.EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, c.EGL_NONE,
+        }) orelse return error.NoCoreContext;
+        return .{ .display = display, .config = config, .context = context };
+    }
+
+    pub fn deinit(self: Egl) void {
+        _ = c.eglMakeCurrent(self.display, null, null, null);
+        _ = c.eglDestroyContext(self.display, self.context);
+        _ = c.eglTerminate(self.display);
+        _ = c.eglReleaseThread();
+    }
+
+    pub fn window(self: Egl, native: *anyopaque) !Surface {
+        return c.eglCreatePlatformWindowSurface(self.display, self.config, native, null) orelse error.WindowSurface;
+    }
+
+    pub fn pbuffer(self: Egl, size: Size) !Surface {
+        const surface = c.eglCreatePbufferSurface(self.display, self.config, &[_]i32{ c.EGL_WIDTH, size.w, c.EGL_HEIGHT, size.h, c.EGL_NONE }) orelse return error.Pbuffer;
+        errdefer self.release(surface);
+        var w: i32 = 0;
+        var h: i32 = 0;
+        if (c.eglQuerySurface(self.display, surface, c.EGL_WIDTH, &w) == 0 or c.eglQuerySurface(self.display, surface, c.EGL_HEIGHT, &h) == 0 or w != size.w or h != size.h) return error.PbufferSize;
+        return surface;
+    }
+
+    pub fn current(self: Egl, surface: Surface) !void {
+        if (c.eglMakeCurrent(self.display, surface, surface, self.context) == 0) return error.MakeCurrent;
+    }
+
+    pub fn cleanupCurrent(self: Egl, surface: Surface) bool {
+        if (c.eglGetCurrentContext() == self.context) return true;
+        self.current(surface) catch {
+            // A withdrawn Wayland window may no longer be usable. If EGL
+            // supports a surfaceless context, GL objects can still be deleted.
+            return c.eglMakeCurrent(self.display, null, null, self.context) != 0;
+        };
+        return true;
+    }
+
+    pub fn uncap(self: Egl) void {
+        // Wayland frame callbacks and the application's deadline pace presentation.
+        _ = c.eglSwapInterval(self.display, 0);
+    }
+
+    pub fn swap(self: Egl, surface: Surface) !void {
+        if (c.eglSwapBuffers(self.display, surface) == 0) return error.SwapBuffers;
+    }
+
+    pub fn release(self: Egl, surface: Surface) void {
+        if (c.eglGetCurrentSurface(c.EGL_DRAW) == surface) _ = c.eglMakeCurrent(self.display, null, null, null);
+        _ = c.eglDestroySurface(self.display, surface);
+    }
+};
+
+const Target = struct {
+    fbo: u32 = 0,
+    tex: u32 = 0,
+
+    fn resize(self: *Target, size: Size) !void {
+        if (self.fbo == 0) c.glGenFramebuffers(1, &self.fbo);
+        if (self.tex == 0) c.glGenTextures(1, &self.tex);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, self.tex);
+        c.glBindBuffer(c.GL_PIXEL_UNPACK_BUFFER, 0);
+        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, size.w, size.h, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, null);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+        c.glBindFramebuffer(c.GL_DRAW_FRAMEBUFFER, self.fbo);
+        c.glFramebufferTexture2D(c.GL_DRAW_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, self.tex, 0);
+        if (c.glCheckFramebufferStatus(c.GL_DRAW_FRAMEBUFFER) != c.GL_FRAMEBUFFER_COMPLETE) return error.IncompleteFramebuffer;
+    }
+
+    fn deinit(self: Target) void {
+        c.glDeleteFramebuffers(1, &self.fbo);
+        c.glDeleteTextures(1, &self.tex);
+    }
+
+    fn capture(self: Target, deck: *pm.Deck, size: Size) !void {
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        state(size);
+        c.glClearColor(0, 0, 0, 1);
+        c.glClear(c.GL_COLOR_BUFFER_BIT);
+        try deck.render();
+        state(size);
+        // 4.1.8 leaves its own read FBO bound. The final Deck image is in 0.
+        c.glBindFramebuffer(c.GL_READ_FRAMEBUFFER, 0);
+        c.glBindFramebuffer(c.GL_DRAW_FRAMEBUFFER, self.fbo);
+        c.glBlitFramebuffer(0, 0, size.w, size.h, 0, 0, size.w, size.h, c.GL_COLOR_BUFFER_BIT, c.GL_NEAREST);
+    }
+};
+
+fn state(size: Size) void {
+    c.glUseProgram(0);
+    c.glBindVertexArray(0);
+    c.glActiveTexture(c.GL_TEXTURE0);
+    c.glViewport(0, 0, size.w, size.h);
+    for ([_]u32{ c.GL_SCISSOR_TEST, c.GL_DEPTH_TEST, c.GL_BLEND, c.GL_STENCIL_TEST, c.GL_CULL_FACE, c.GL_RASTERIZER_DISCARD, c.GL_FRAMEBUFFER_SRGB }) |flag| c.glDisable(flag);
+    c.glColorMask(c.GL_TRUE, c.GL_TRUE, c.GL_TRUE, c.GL_TRUE);
+    c.glPolygonMode(c.GL_FRONT_AND_BACK, c.GL_FILL);
+}
+
+fn attach(program: u32, kind: u32, source: [*:0]const u8) !void {
+    const shader = c.glCreateShader(kind);
+    if (shader == 0) return error.ShaderCreate;
+    defer c.glDeleteShader(shader);
+    c.glShaderSource(shader, 1, @ptrCast(&source), null);
+    c.glCompileShader(shader);
+    var ok: i32 = 0;
+    c.glGetShaderiv(shader, c.GL_COMPILE_STATUS, &ok);
+    if (ok == 0) {
+        var log: [4096]u8 = undefined;
+        var n: i32 = 0;
+        c.glGetShaderInfoLog(shader, log.len, &n, &log);
+        std.log.err("compositor shader: {s}", .{log[0..@intCast(n)]});
+        return error.ShaderCompile;
+    }
+    c.glAttachShader(program, shader);
+}
+
+const Pipeline = struct {
+    const uniforms = .{ "deckA", "deckB", "dual", "mode", "weight", "sectors", "aspect", "hue", "saturation", "brightness" };
+    program: u32,
+    vao: u32 = 0,
+    loc: [uniforms.len]i32 = undefined,
+    a: Target = .{},
+    b: Target = .{},
+
+    fn init() !Pipeline {
+        const program = c.glCreateProgram();
+        if (program == 0) return error.ProgramCreate;
+        errdefer c.glDeleteProgram(program);
+        try attach(program, c.GL_VERTEX_SHADER, @embedFile("compositor.vert.glsl"));
+        try attach(program, c.GL_FRAGMENT_SHADER, @embedFile("compositor.frag.glsl"));
+        c.glLinkProgram(program);
+        var ok: i32 = 0;
+        c.glGetProgramiv(program, c.GL_LINK_STATUS, &ok);
+        if (ok == 0) {
+            var log: [4096]u8 = undefined;
+            var n: i32 = 0;
+            c.glGetProgramInfoLog(program, log.len, &n, &log);
+            std.log.err("compositor link: {s}", .{log[0..@intCast(n)]});
+            return error.ShaderLink;
+        }
+        var self: Pipeline = .{ .program = program };
+        inline for (uniforms, 0..) |name, i| self.loc[i] = c.glGetUniformLocation(program, name);
+        c.glGenVertexArrays(1, &self.vao);
+        return self;
+    }
+
+    fn deinit(self: Pipeline) void {
+        self.b.deinit();
+        self.a.deinit();
+        c.glDeleteVertexArrays(1, &self.vao);
+        c.glDeleteProgram(self.program);
+    }
+
+    fn draw(self: Pipeline, size: Size, dual: bool, fx: effects.Settings) void {
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        state(size);
+        c.glUseProgram(self.program);
+        c.glBindVertexArray(self.vao);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, self.a.tex);
+        c.glBindSampler(0, 0);
+        c.glActiveTexture(c.GL_TEXTURE1);
+        c.glBindTexture(c.GL_TEXTURE_2D, if (dual) self.b.tex else self.a.tex);
+        c.glBindSampler(1, 0);
+        c.glUniform1i(self.loc[0], 0);
+        c.glUniform1i(self.loc[1], 1);
+        c.glUniform1i(self.loc[2], @intFromBool(dual));
+        c.glUniform1i(self.loc[3], @intFromEnum(fx.blend));
+        c.glUniform1f(self.loc[4], fx.weight);
+        c.glUniform1i(self.loc[5], fx.sectors);
+        c.glUniform1f(self.loc[6], @as(f32, @floatFromInt(size.w)) / @as(f32, @floatFromInt(size.h)));
+        c.glUniform1f(self.loc[7], fx.hue);
+        c.glUniform1f(self.loc[8], fx.saturation);
+        c.glUniform1f(self.loc[9], fx.brightness);
+        c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
+        c.glActiveTexture(c.GL_TEXTURE0);
+    }
+};
+
+pub const Scene = struct {
+    a: *pm.Deck,
+    b: ?*pm.Deck = null,
+    pipeline: Pipeline,
+    size: Size = .{ .w = 0, .h = 0 },
+    next_preset: usize = 0,
+    next_switch: u64 = 0,
+    opts: Options,
+    library: pm.Library,
+
+    // The caller must keep its EGL context current through init/draw/deinit.
+    pub fn init(opts: Options, library: pm.Library) !Scene {
+        const a = try pm.Deck.create("A", opts);
+        errdefer a.deinit();
+        const b = if (library.deck_b != null) try pm.Deck.create("B", opts) else null;
+        errdefer if (b) |deck| deck.deinit();
+        const pipeline = try Pipeline.init();
+        return .{ .a = a, .b = b, .pipeline = pipeline, .opts = opts, .library = library };
+    }
+
+    pub fn deinit(self: Scene) void {
+        self.pipeline.deinit();
+        if (self.b) |deck| deck.deinit();
+        self.a.deinit();
+    }
+
+    fn cycle(self: *Scene, now: u64, startup: bool) !void {
+        const paths = self.library.paths;
+        if (startup) {
+            if (self.b) |b| try b.load(self.library.deck_b.?, false);
+            if (self.library.splice) |data| return self.a.load(data, true);
+        } else if (paths.len <= 1 or now < self.next_switch) return;
+        self.next_switch = now +| @as(u64, @intFromFloat(self.opts.preset_duration * std.time.ns_per_s));
+        for (0..paths.len) |_| {
+            const path = paths[self.next_preset];
+            self.next_preset = (self.next_preset + 1) % paths.len;
+            self.a.load(path, false) catch continue;
+            return;
+        }
+        if (startup) return error.PresetSwitchFailed;
+        std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
+    }
+
+    pub fn draw(self: *Scene, size: Size, pcm: []const f32, now: u64) !void {
+        const first = self.size.w == 0;
+        if (size.w != self.size.w or size.h != self.size.h) {
+            try self.pipeline.a.resize(size);
+            self.a.resize(size.w, size.h);
+            if (self.b) |deck| {
+                try self.pipeline.b.resize(size);
+                deck.resize(size.w, size.h);
+            }
+            self.size = size;
+        }
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        try self.cycle(now, first);
+        self.a.feed(self.b, pcm);
+        try self.pipeline.a.capture(self.a, size);
+        if (self.b) |deck| try self.pipeline.b.capture(deck, size);
+        self.pipeline.draw(size, self.b != null, self.opts.fx);
+        const err = c.glGetError();
+        if (err != c.GL_NO_ERROR) {
+            std.log.err("OpenGL frame failed (0x{x})", .{err});
+            return error.Draw;
+        }
+    }
+};
+
+pub fn exportPng(path: [:0]const u8, size: Size) !void {
+    const alloc = std.heap.c_allocator;
+    const pixels = try alloc.alloc(u8, @as(usize, @intCast(size.w)) * @as(usize, @intCast(size.h)) * 4);
+    defer alloc.free(pixels);
+    c.glBindFramebuffer(c.GL_READ_FRAMEBUFFER, 0);
+    c.glBindBuffer(c.GL_PIXEL_PACK_BUFFER, 0);
+    c.glPixelStorei(c.GL_PACK_ROW_LENGTH, 0);
+    c.glPixelStorei(c.GL_PACK_SKIP_ROWS, 0);
+    c.glPixelStorei(c.GL_PACK_SKIP_PIXELS, 0);
+    c.glPixelStorei(c.GL_PACK_ALIGNMENT, 1);
+    c.glReadPixels(0, 0, size.w, size.h, c.GL_RGBA, c.GL_UNSIGNED_BYTE, pixels.ptr);
+    if (c.glGetError() != c.GL_NO_ERROR) return error.ReadPixels;
+    var image = std.mem.zeroes(c.png_image);
+    defer c.png_image_free(&image);
+    image.version = c.PNG_IMAGE_VERSION;
+    image.width = @intCast(size.w);
+    image.height = @intCast(size.h);
+    image.format = c.PNG_FORMAT_RGBA;
+    if (c.png_image_write_to_file(&image, path.ptr, 0, pixels.ptr, -size.w * 4, null) == 0) {
+        std.log.err("write '{s}': {s}", .{ path, std.mem.sliceTo(&image.message, 0) });
+        return error.WritePng;
+    }
+}
