@@ -6,11 +6,6 @@
 
 const std = @import("std");
 
-// ---------------------------------------------------------------------------
-// Tests that exercise the six bundled presets. They live next to the preset
-// directory so `@embedFile` stays inside the test module's package directory.
-// ---------------------------------------------------------------------------
-
 const mashup = @import("mashup");
 const testing = std.testing;
 
@@ -31,14 +26,17 @@ const preset_names = [_][]const u8{
     "04-jade-ribbons",
     "05-cyber-grid",
     "06-deep-nebula",
+    "07-kaleido-lotus",
+    "08-liquid-chrome",
+    "09-acid-bloom",
+    "10-aurora-warp",
+    "11-hyper-tunnel",
+    "12-prism-fracture",
 };
-const preset_sources = [_][]const u8{
-    @embedFile("01-everforest-pulse.milk"),
-    @embedFile("02-neon-vortex.milk"),
-    @embedFile("03-solar-flare.milk"),
-    @embedFile("04-jade-ribbons.milk"),
-    @embedFile("05-cyber-grid.milk"),
-    @embedFile("06-deep-nebula.milk"),
+const preset_sources: [preset_names.len][]const u8 = sources: {
+    var sources: [preset_names.len][]const u8 = undefined;
+    for (preset_names, 0..) |name, i| sources[i] = @embedFile(name ++ ".milk");
+    break :sources sources;
 };
 
 test "presets: every bundled preset parses and splices cleanly" {
@@ -53,8 +51,6 @@ test "presets: every bundled preset parses and splices cleanly" {
         try testing.expect(std.mem.indexOf(u8, source, "PSVERSION_WARP=3") != null);
         try testing.expect(std.mem.indexOf(u8, source, "PSVERSION_COMP=3") != null);
         // No external textures: the engine only ships idle textures anyway.
-        try testing.expect(std.mem.indexOf(u8, source, "sampler_rand") == null);
-        try testing.expect(std.mem.indexOf(u8, source, "sampler_noise") == null);
         try testing.expect(std.mem.indexOf(u8, source, "_image=") == null);
         try testing.expect(std.mem.indexOf(u8, source, "GetMain(") != null);
 
@@ -95,117 +91,111 @@ test "presets: every bundled preset parses and splices cleanly" {
         try expectLines(check.comp_lines, again.comp_lines);
     }
 
-    // Splice every preset's layers onto every other preset's layers (6^4 = 1296).
-    for (parsed[0..parsed_count]) |*motion| {
-        for (parsed[0..parsed_count]) |*overlays| {
-            for (parsed[0..parsed_count]) |*warp| {
-                for (parsed[0..parsed_count]) |*comp| {
-                    const out = try mashup.splice(testing.allocator, .{
-                        .motion = motion,
-                        .overlays = overlays,
-                        .warp = warp,
-                        .comp = comp,
-                    });
-                    defer testing.allocator.free(out);
+    // The modular sum covers every combination in any three domains, and every
+    // preset in each domain, in 12^3 = 1,728 cases rather than 20,736.
+    for (&parsed, 0..) |*motion, m| {
+        for (&parsed, 0..) |*overlays, o| {
+            for (&parsed, 0..) |*warp, w| {
+                const comp = &parsed[(m + o + w) % parsed.len];
+                const out = try mashup.splice(testing.allocator, .{
+                    .motion = motion,
+                    .overlays = overlays,
+                    .warp = warp,
+                    .comp = comp,
+                });
+                defer testing.allocator.free(out);
 
-                    var merged = try mashup.parse(testing.allocator, out);
-                    defer merged.deinit(testing.allocator);
-                    try expectLines(motion.motion_lines, merged.motion_lines);
-                    try expectLines(overlays.overlay_lines, merged.overlay_lines);
-                    try expectLines(warp.warp_lines, merged.warp_lines);
-                    try expectLines(comp.comp_lines, merged.comp_lines);
-                    try testing.expectEqual(@as(u32, 3), merged.ps_version);
-                    try testing.expectEqual(@as(u32, 3), merged.ps_version_warp);
-                    try testing.expectEqual(@as(u32, 3), merged.ps_version_comp);
-                }
+                var merged = try mashup.parse(testing.allocator, out);
+                defer merged.deinit(testing.allocator);
+                try expectLines(motion.motion_lines, merged.motion_lines);
+                try expectLines(overlays.overlay_lines, merged.overlay_lines);
+                try expectLines(warp.warp_lines, merged.warp_lines);
+                try expectLines(comp.comp_lines, merged.comp_lines);
+                try testing.expectEqual(@as(u32, 3), merged.ps_version);
+                try testing.expectEqual(@as(u32, 3), merged.ps_version_warp);
+                try testing.expectEqual(@as(u32, 3), merged.ps_version_comp);
             }
         }
     }
 }
 
 test "presets: warp and comp shader blocks are well formed" {
-    inline for (.{
-        .{ "01", @embedFile("01-everforest-pulse.milk") },
-        .{ "02", @embedFile("02-neon-vortex.milk") },
-        .{ "03", @embedFile("03-solar-flare.milk") },
-        .{ "04", @embedFile("04-jade-ribbons.milk") },
-        .{ "05", @embedFile("05-cyber-grid.milk") },
-        .{ "06", @embedFile("06-deep-nebula.milk") },
-    }) |preset| {
-        try checkShaderBlock(preset[1], "warp_", preset[0]);
-        try checkShaderBlock(preset[1], "comp_", preset[0]);
+    for (preset_names, preset_sources) |name, source| {
+        var parsed = try mashup.parse(testing.allocator, source);
+        defer parsed.deinit(testing.allocator);
+        checkShaderBlock(parsed.warp_lines, "warp_") catch |err| {
+            std.debug.print("{s}: invalid warp shader block\n", .{name});
+            return err;
+        };
+        checkShaderBlock(parsed.comp_lines, "comp_") catch |err| {
+            std.debug.print("{s}: invalid composite shader block\n", .{name});
+            return err;
+        };
     }
 }
 
 /// Verifies one shader section: starts at `<prefix>1=` with `shader_body`,
 /// has exactly one balanced brace pair, assigns `ret`, and contains no
 /// external sampler use.
-fn checkShaderBlock(source: []const u8, comptime prefix: []const u8, comptime label: []const u8) !void {
-    var opens: isize = 0;
-    var closes: isize = 0;
-    var has_shader_body = false;
+fn checkShaderBlock(lines: []const []const u8, prefix: []const u8) !void {
+    try testing.expect(lines.len >= 4);
+    var depth: i32 = 0;
     var has_ret = false;
-    var line_count: usize = 0;
-
-    var index: usize = 1;
-    while (index <= 512) : (index += 1) {
+    for (lines, 1..) |line, index| {
         var key_buf: [32]u8 = undefined;
-        const key = try std.fmt.bufPrint(&key_buf, "\n{s}{d}=", .{ prefix, index });
-        const at = std.mem.indexOf(u8, source, key) orelse break;
-        const start = at + 1;
-        const end = std.mem.indexOfScalarPos(u8, source, start, '\n') orelse source.len;
-        const line = source[start + key.len - 1 .. end];
-        line_count += 1;
-
-        if (index == 1 and std.mem.indexOf(u8, line, "shader_body") == null) {
-            std.debug.print("preset {s}: {s}1 must start with shader_body, got: {s}\n", .{ label, prefix, line });
-            return error.ShaderBlock;
+        const key = try std.fmt.bufPrint(&key_buf, "{s}{d}=`", .{ prefix, index });
+        try testing.expect(std.mem.startsWith(u8, line, key));
+        const code = std.mem.trim(u8, line[key.len..], " \t");
+        if (index == 1) try testing.expectEqualStrings("shader_body", code);
+        if (index == 2) try testing.expectEqualStrings("{", code);
+        if (index == lines.len) try testing.expectEqualStrings("}", code);
+        if (depth == 1 and std.mem.startsWith(u8, code, "ret =")) has_ret = true;
+        var tokens = std.mem.tokenizeAny(u8, code, " \t=;+-*/(),.{}[]<>?:");
+        while (tokens.next()) |token| {
+            try testing.expect(!std.mem.startsWith(u8, token, "sampler_"));
+            try testing.expect(!std.mem.eql(u8, token, "ang") and !std.mem.eql(u8, token, "mix"));
         }
-        if (std.mem.indexOf(u8, line, "shader_body") != null) has_shader_body = true;
-        if (std.mem.indexOf(u8, line, "ret") != null) has_ret = true;
-        if (std.mem.indexOf(u8, line, "sampler_rand") != null or
-            std.mem.indexOf(u8, line, "sampler_noise") != null)
-        {
-            std.debug.print("preset {s}: {s} section references an external sampler: {s}\n", .{ label, prefix, line });
-            return error.ShaderBlock;
-        }
-        for (line) |c| switch (c) {
-            '{' => opens += 1,
-            '}' => closes += 1,
+        for (code) |c| switch (c) {
+            '{' => depth += 1,
+            '}' => depth -= 1,
             else => {},
         };
+        if (index > 1 and index < lines.len) try testing.expectEqual(@as(i32, 1), depth);
     }
-
-    if (line_count < 3) {
-        std.debug.print("preset {s}: {s} section too short ({d} lines)\n", .{ label, prefix, line_count });
-        return error.ShaderBlock;
-    }
-    if (opens != closes or opens != 1) {
-        std.debug.print("preset {s}: {s} braces unbalanced ({d} open, {d} close)\n", .{ label, prefix, opens, closes });
-        return error.ShaderBlock;
-    }
-    if (!has_shader_body or !has_ret) {
-        std.debug.print("preset {s}: {s} section missing shader_body or ret\n", .{ label, prefix });
-        return error.ShaderBlock;
-    }
+    try testing.expectEqual(@as(i32, 0), depth);
+    try testing.expect(has_ret);
 }
 
 test "starter overlay equations use numbered projectM keys and variables" {
     for (preset_sources) |source| {
         var lines = std.mem.splitScalar(u8, source, '\n');
-        var equations: usize = 0;
+        var equations: std.StringHashMapUnmanaged(usize) = .empty;
+        defer equations.deinit(testing.allocator);
         while (lines.next()) |line| {
             if (!std.mem.startsWith(u8, line, "wave_") and !std.mem.startsWith(u8, line, "shape_")) continue;
             const equal = std.mem.indexOfScalar(u8, line, '=') orelse continue;
             const key = line[0..equal];
             if (std.mem.indexOf(u8, key, "_per_") == null) continue;
-            try testing.expect(std.ascii.isDigit(key[key.len - 1]));
+            const digits = std.mem.trimEnd(u8, key, "0123456789").len;
+            const number = try std.fmt.parseUnsigned(usize, key[digits..], 10);
+            const series = try equations.getOrPut(testing.allocator, key[0..digits]);
+            if (!series.found_existing) series.value_ptr.* = 0;
+            series.value_ptr.* += 1;
+            try testing.expectEqual(series.value_ptr.*, number);
             var tokens = std.mem.tokenizeAny(u8, line[equal + 1 ..], " \t=;+-*/(),");
             while (tokens.next()) |token| {
                 try testing.expect(!std.mem.eql(u8, token, "alf") and !std.mem.eql(u8, token, "value"));
             }
-            equations += 1;
         }
-        try testing.expect(equations > 0);
+        try testing.expect(equations.contains("shape_0_per_frame"));
+        try testing.expect(equations.contains("wave_0_per_frame"));
+    }
+    for (preset_sources[6..]) |source| {
+        try testing.expect(std.mem.indexOf(u8, source, "SPDX-License-Identifier: GPL-3.0-only") != null);
+        try testing.expect(std.mem.indexOf(u8, source, "\nwave_0_per_frame1=a =") != null);
+        const start = std.mem.indexOf(u8, source, "\nwave_0_per_point1=") orelse return error.MissingPointEquation;
+        const end = std.mem.indexOfScalarPos(u8, source, start + 1, '\n') orelse source.len;
+        const point = source[start + 1 .. end];
+        try testing.expect(std.mem.indexOf(u8, point, "value1") != null and std.mem.indexOf(u8, point, "value2") != null);
     }
 }

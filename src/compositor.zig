@@ -294,14 +294,14 @@ pub const Scene = struct {
     fn cycle(self: *Scene, now: u64, startup: bool) !void {
         const paths = self.library.paths;
         if (startup) {
-            if (self.b) |b| try b.load(self.library.deck_b.?, false);
-            if (self.library.splice) |data| return self.a.load(data, true);
+            if (self.b) |b| try b.loadPath(self.library.deck_b.?, self.library.bundledDir(self.library.deck_b_kind));
+            if (self.library.splice) |data| return self.a.loadData("mashup", data);
         } else if (paths.len <= 1 or now < self.next_switch) return;
         self.next_switch = now +| @as(u64, @intFromFloat(self.opts.preset_duration * std.time.ns_per_s));
         for (0..paths.len) |_| {
             const path = paths[self.next_preset];
             self.next_preset = (self.next_preset + 1) % paths.len;
-            self.a.load(path, false) catch continue;
+            self.a.loadPath(path, self.library.bundledDir(self.library.paths_kind)) catch continue;
             return;
         }
         if (startup) return error.PresetSwitchFailed;

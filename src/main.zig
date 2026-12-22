@@ -22,6 +22,13 @@ pub fn main() !u8 {
         }
         return 0;
     };
+    if (opts.list_bundled_presets) {
+        listBundledPresets() catch |err| {
+            std.log.err("{s}", .{@errorName(err)});
+            return 1;
+        };
+        return 0;
+    }
     if (opts.status_fd) |fd| {
         const flags = std.os.linux.fcntl(fd, posix.F.GETFL, 0);
         const access = flags & 3;
@@ -48,6 +55,17 @@ pub fn main() !u8 {
     return 0;
 }
 
+fn listBundledPresets() !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const catalog = try pm.bundled(arena.allocator());
+    defer catalog.close();
+    for (catalog.names) |name| {
+        try writeAll(posix.STDOUT_FILENO, name);
+        try writeAll(posix.STDOUT_FILENO, "\n");
+    }
+}
+
 fn writeAll(fd: i32, text: []const u8) !void {
     var rest = text;
     while (rest.len > 0) {
@@ -71,6 +89,7 @@ fn run(opts: cli.Options, status: *live.Status) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const library = try pm.Library.load(arena.allocator(), opts);
+    defer library.deinit();
     var input: Audio = .{ .beat = opts.test_beat };
     defer input.deinit();
     if (opts.audio) input.start(opts.audio_source, status.signal) catch |err| switch (err) {

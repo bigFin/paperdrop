@@ -1,0 +1,91 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: pleated curtains above a subarctic tree line.
+
+[preset00]
+preset_name=10-aurora-warp
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.966
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.8
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.65
+fWarpScale=2.8
+fZoomExponent=1.0
+zoom=1.0
+rot=0.0
+cx=0.5
+cy=0.55
+warp=0.18
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=384
+wavecode_0_bAdditive=1
+wavecode_0_scaling=0.38
+wavecode_0_smoothing=0.85
+wavecode_0_r=0.36
+wavecode_0_g=1.0
+wavecode_0_b=0.70
+wavecode_0_a=0.32
+shapecode_0_enabled=1
+shapecode_0_sides=48
+shapecode_0_additive=1
+shapecode_0_num_inst=1
+shapecode_0_rad=0.20
+shapecode_0_r=0.25
+shapecode_0_g=0.40
+shapecode_0_b=0.95
+shapecode_0_a=0.26
+shapecode_0_a2=0.0
+shapecode_0_border_a=0.0
+wave_0_per_frame1=a = 0.18 + 0.12*min(mid_att,2);
+wave_0_per_point1=x = sample + 0.02*value2; y = 0.47 + 0.12*sin(9*sample + time*0.55) + 0.07*sin(17*sample - time) + 0.13*value1;
+shape_0_per_frame1=x = 0.69 + 0.11*sin(time*0.21); y = 0.54 + 0.08*cos(time*0.38); rad = 0.20 + 0.026*min(bass_att,2); a = 0.20 + 0.12*min(mid_att,2);
+per_frame_1=dy = 0.004 + 0.005*min(mid_att,2);
+per_frame_2=zoom = 1.002 + 0.004*min(bass_att,2);
+per_pixel_1=dx = dx + 0.005*sin(y*12 - time*0.7);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float fold = sin(17.0*uv.x + 5.0*uv.y - time*0.65);
+warp_4=`  float2 drift = float2(fold*0.004, -0.007 - 0.008*saturate(mid_att));
+warp_5=`  ret = GetMain(uv + drift);
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float xSky = uv.x;
+comp_4=`  float h = 1.0 - uv.y;
+comp_5=`  float t = time*0.59;
+comp_6=`  float breath = saturate(0.57*bass_att + 0.2*mid_att);
+comp_7=`  float fold = 0.62*sin(xSky*8.8+t) + 0.37*sin(xSky*17.0-t*1.3);
+comp_8=`  float hem = 0.29 + 0.125*fold + 0.053*breath;
+comp_9=`  float lift = h - hem;
+comp_10=`  float pleats = 0.54 + 0.27*sin(68.0*xSky + 5.2*fold - 5.5*lift) + 0.17*sin(143.0*xSky + 8.4*fold + 5.6*lift);
+comp_11=`  float silk = smoothstep(-0.028,0.044,lift)*exp(-max(0.0,lift)*(3.0 + 1.4*fold));
+comp_12=`  float veilLift = h - (0.48 + 0.094*cos(10.0*xSky - t*0.75));
+comp_13=`  float veil = smoothstep(-0.05,0.07,veilLift)*exp(-max(0.0,veilLift)*3.2);
+comp_14=`  float3 silkColor = lerp(float3(0.06,0.85,0.52), float3(0.57,0.28,0.92), smoothstep(0.07,0.60,lift));
+comp_15=`  float2 stars = uv * float2(97.0,53.0);
+comp_16=`  float starSeed = frac(sin(dot(floor(stars), float2(17.86,83.07)))*19763.43);
+comp_17=`  float pin = 1.0 - smoothstep(0.035,0.11,length(frac(stars)-0.5));
+comp_18=`  float3 col = lerp(float3(0.034,0.10,0.13),float3(0.034,0.026,0.115),saturate(h));
+comp_19=`  col += silkColor * silk * pleats * (0.98 + 0.55*breath);
+comp_20=`  col += float3(0.27,0.33,0.90) * veil * (0.20 + 0.19*sin(91.0*xSky + 6.0*fold));
+comp_21=`  col += float3(0.61,0.77,1.0)*pin*step(0.87,starSeed)*saturate(h+0.24);
+comp_22=`  float ridge = 0.15 + 0.025*sin(9.4*xSky) + 0.026*sin(19.5*xSky+0.6) + 0.014*cos(34.0*xSky);
+comp_23=`  float treeId = floor(xSky*63.0);
+comp_24=`  float trees = (1.0-2.0*abs(frac(xSky*63.0)-0.5))*(0.025 + 0.075*frac(sin(treeId*18.57)*4375.13));
+comp_25=`  col = lerp(float3(0.029,0.068,0.087), col, smoothstep(ridge-0.003,ridge+0.003,h));
+comp_26=`  ret = lerp(float3(0.010,0.025,0.028), col + 0.12*GetMain(uv), smoothstep(0.084+trees,0.089+trees,h));
+comp_27=`}

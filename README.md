@@ -10,9 +10,11 @@ GPL-3.0-only.
 nix build .
 ./result/bin/paperdrop --test-beat
 ./result/bin/paperdrop --output DP-1 --screensaver --dismiss-on-input --audio
-./result/bin/paperdrop --preset presets/01-everforest-pulse.milk \
-  --deck-b presets/02-neon-vortex.milk --blend-mode screen --blend-weight 0.5 \
-  --kaleidoscope 4 --hue-shift 45 --test-beat --export-still-png preview.png
+./result/bin/paperdrop --list-bundled-presets
+./result/bin/paperdrop --bundled-preset 10-aurora-warp.milk \
+  --deck-b-bundled 07-kaleido-lotus.milk --blend-mode screen \
+  --test-beat --export-still-png preview.png
+./result/bin/paperdrop --mashup-seed 42 --test-beat --export-still-png mashup.png
 ~~~
 
 The default is a click-through wallpaper across all Wayland outputs. Use
@@ -33,13 +35,24 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   be resolved or goes away, the visualizer continues without audio, never with
   a fallback microphone. To record the default source, explicitly opt in with
   `--audio --audio-source mic`.
-- The bundled presets are found via `PAPERDROP_PRESETS_DIR`, next to the
-  installed program in `../share/paperdrop/presets`, or in `./presets`. A preset
-  directory cycles through sorted `.milk` files every 30 seconds by default.
-  Override this with `--preset-duration`. `--preset` fixes Deck A to one file.
+- The 12 bundled starters are original GPL-3.0-only presets. Paperdrop looks
+  in `PAPERDROP_PRESETS_DIR` if set, otherwise in `../share/paperdrop/presets`
+  relative to the executable, then in `./presets`. `--list-bundled-presets`
+  must be used alone. It prints the selectable `.milk` basenames in sorted
+  order to stdout and exits without starting graphics or audio. The bundled
+  catalog only accepts regular files, not symlinks.
+- Use `--bundled-preset FILENAME` to fix Deck A and `--deck-b-bundled FILENAME`
+  to fix Deck B, without passing full paths. Each selector takes a basename
+  ending in `.milk`, without path separators, `..`, or control characters.
+  Use `--preset PATH` or `--deck-b PATH` for files outside the bundle. With no
+  Deck A selection, Paperdrop cycles through the bundled presets. To cycle a
+  different directory, use `--preset-dir DIR`. The default interval is 30
+  seconds; set `--preset-duration` to change it.
 - `--mashup motion.milk,overlays.milk,warp.milk,comp.milk` takes each domain
-  from its named file. `--mashup-dir DIR --mashup-seed 42` picks the four sources
-  reproducibly from a sorted directory; they may repeat. Deck B stays fixed.
+  from its named file. `--mashup-seed 42` picks the four sources reproducibly
+  from the sorted bundled catalog; they may repeat. Add `--mashup-dir DIR`
+  to use a different catalog, or use `--mashup-dir DIR` alone for a random
+  mashup. Deck A takes only one source option; Deck B stays fixed.
 - Blend weight defaults to 0.5 with Deck B, otherwise 0. The kaleidoscope and
   color grade work with either one or two decks. See `--help` for ranges.
 

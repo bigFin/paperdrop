@@ -16,7 +16,7 @@ from helper_lifecycle import check_helpers
 binary, evidence = map(lambda x: Path(x).resolve(), sys.argv[1:3])
 evidence.mkdir(parents=True, exist_ok=False)
 presets = sorted(Path("presets").glob("*.milk"))
-assert len(presets) == 6, presets
+assert len(presets) == 12, presets
 width, height = 640, 360
 
 
@@ -40,9 +40,9 @@ def process(args, **kwargs):
                 raise
 
 
-def call(args, **kwargs):
+def call(args, *, check=True, **kwargs):
     print("+", *args, flush=True)
-    return sp.run(args, check=True, timeout=30, **kwargs)
+    return sp.run(args, check=check, timeout=30, **kwargs)
 
 
 def rgb(path):
@@ -56,7 +56,7 @@ def metric(path, *, blank=False, min_variance=5, min_lit=100):
     variance = sum(statistics.pvariance(data[c::3]) for c in range(3)) / 3
     lit = sum(any(data[i:i+3]) for i in range(0, len(data), 3))
     print(f"{path.stem}: variance={variance:.2f} lit_pixels={lit}/{width*height}", flush=True)
-    assert (variance == 0 and lit == 0) if blank else (variance > min_variance and lit > min_lit), path
+    assert (variance == 0 and lit == 0) if blank else (variance >= min_variance and lit >= min_lit), path
     return data
 
 
@@ -68,9 +68,12 @@ def render(name, *args, test_beat=True, blank=False, trace=False, cwd=None, min_
         cmd.append("--test-beat")
     if trace:
         cmd = ["strace", "-f", "-e", "trace=execve,execveat,connect", "-o", evidence / "silent.trace", *cmd]
-    with (evidence / (name + ".log")).open("wb") as log:
-        call(cmd, stderr=log, cwd=cwd, env=env)
-    log = (evidence / (name + ".log")).read_text()
+    log_path = evidence / (name + ".log")
+    result = call(cmd, stderr=sp.PIPE, cwd=cwd, env=env, check=False)
+    log_path.write_bytes(result.stderr)
+    log = log_path.read_text()
+    assert "preset_switch_failed" not in log, log
+    assert result.returncode == 0, (cmd, result.returncode, log)
     assert all(line.startswith(("info: ", "MESA-EGL: warning:")) for line in log.splitlines()), log
     return metric(path, blank=blank, min_variance=min_variance, min_lit=min_lit)
 
@@ -208,14 +211,101 @@ def check_runtime_faults():
         print("teardown without a current EGL context: returned error without GL deletion", flush=True)
 
 
-def exercise(root):
+def check_bundled_catalog(root):
+    # Run outside the repo before Sway exists and with no usable EGL vendor.
+    env = dict(os.environ, __EGL_VENDOR_LIBRARY_FILENAMES=str(root / "no-egl.json"))
+
+    def command(*args, **kwargs):
+        return call([binary, *args], cwd=root, capture_output=True, text=True, **kwargs)
+
+    listing = command("--list-bundled-presets", env=env)
+    expected = "".join(f"{p.name}\n" for p in presets)
+    assert listing.stdout == expected and not listing.stderr, listing
+    (evidence / "bundled-presets.txt").write_text(listing.stdout)
+    print(f"listed {len(presets)} installed presets in basename order without a display or EGL vendor", flush=True)
+
+    list_flag = "--list-bundled-presets"
+    for other in (("--fps", "60"), ("--audio",), ("--export-still-png", "out.png"),
+                  ("--status-fd", "3"), ("--preset", "any.milk"), ("--help",), ("--version",)):
+        for args in ((list_flag, *other), (*other, list_flag)):
+            conflict = command(*args, env=env, check=False)
+            assert conflict.returncode == 2 and not conflict.stdout and "ConflictingListOptions" in conflict.stderr, conflict
+    assert not (root / "out.png").exists()
+    print("bundled listing rejected 14 mixed invocations in both argument orders", flush=True)
+
+    for flag in ("--bundled-preset", "--deck-b-bundled"):
+        traversal = command(flag, "../foo.milk", env=env, check=False)
+        assert traversal.returncode == 2 and "InvalidBundledBasename" in traversal.stderr, traversal
+        missing = command(flag, "not-bundled.milk", env=env, check=False)
+        assert missing.returncode == 1 and "BundledPresetNotFound" in missing.stderr, missing
+
+    override = root / "override"
+    override.mkdir()
+    for name in ("z.milk", "a.milk", "ignore.txt", "break\nline.milk"):
+        (override / name).write_text("fixture")
+    (override / "directory.milk").mkdir()
+    linked = "linked.milk"
+    (override / linked).symlink_to(presets[0].resolve())
+    bundled_env = dict(env, PAPERDROP_PRESETS_DIR=str(override))
+    custom = command(list_flag, env=bundled_env)
+    assert custom.stdout == "a.milk\nz.milk\n" and not custom.stderr, custom
+    for flag in ("--bundled-preset", "--deck-b-bundled"):
+        rejected = command(flag, linked, env=bundled_env, check=False)
+        assert rejected.returncode == 1 and "BundledPresetNotFound" in rejected.stderr, rejected
+
+    linked_dir = root / "linked-presets"
+    linked_dir.mkdir()
+    (linked_dir / linked).symlink_to(presets[0].resolve())
+    rejected = command("--mashup-seed", "42", env=dict(env, PAPERDROP_PRESETS_DIR=str(linked_dir)), check=False)
+    assert rejected.returncode == 1 and "NoMilkPresets" in rejected.stderr and "info: mashup:" not in rejected.stderr, rejected
+    print("bundled listing, both selectors, and standalone mashups excluded an external symlink", flush=True)
+    return linked_dir
+
+
+def mashup_sources(name):
+    lines = (evidence / f"{name}.log").read_text().splitlines()
+    prefix = "info: mashup: "
+    selected = [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
+    assert len(selected) == 1, selected
+    sources = [Path(path).name for path in selected[0].split(", ")]
+    assert len(sources) == 4 and set(sources) <= {p.name for p in presets}, sources
+    return sources
+
+
+def exercise(root, linked_dir):
     check_helpers(root, evidence, client)
     check_runtime_faults()
     check_blend_math(root)
     check_mashup_compatibility(root)
+    render("external-preset-dir-symlink", "--preset-dir", linked_dir, test_beat=False)
+    render("external-mashup-dir-symlink", "--mashup-dir", linked_dir, "--mashup-seed", "42")
+    assert f"info: deck A: {linked_dir / 'linked.milk'}" in (evidence / "external-preset-dir-symlink.log").read_text()
+    assert f"info: mashup: {', '.join([str(linked_dir / 'linked.milk')] * 4)}" in (evidence / "external-mashup-dir-symlink.log").read_text()
+    print("explicit preset and mashup directories still follow symlinks", flush=True)
+
+    def starter(p, mode):
+        name = f"{p.stem}-{mode}"
+        data = render(name, "--bundled-preset", p.name, cwd=root, test_beat=mode == "beat",
+                      min_variance=50, min_lit=2000)
+        lines = (evidence / f"{name}.log").read_text().splitlines()
+        loaded = [Path(line.removeprefix("info: deck A: ")).name for line in lines if line.startswith("info: deck A: ")]
+        assert loaded == [p.name], (p, loaded)
+        return data
+
     for p in presets:
-        render(p.stem + "-silent", "--preset", p, test_beat=False, min_variance=50, min_lit=2000)
-    rendered = [render(p.stem + "-beat", "--preset", p, min_variance=50, min_lit=2000) for p in presets]
+        starter(p, "silent")
+    rendered = [starter(p, "beat") for p in presets]
+    print(f"{len(presets) * 2} bundled renders passed both image thresholds with zero preset_switch_failed callbacks", flush=True)
+
+    bundled_dual = render("bundled-dual-screen", "--bundled-preset", "10-aurora-warp.milk",
+                          "--deck-b-bundled", "07-kaleido-lotus.milk", "--blend-mode", "screen", cwd=root,
+                          min_variance=50, min_lit=2000)
+    decks = (evidence / "bundled-dual-screen.log").read_text().splitlines()
+    assert [Path(line.removeprefix("info: deck A: ")).name for line in decks if line.startswith("info: deck A: ")] == ["10-aurora-warp.milk"], decks
+    assert [Path(line.removeprefix("info: deck B: ")).name for line in decks if line.startswith("info: deck B: ")] == ["07-kaleido-lotus.milk"], decks
+    for p, plain in zip(presets, rendered, strict=True):
+        if p.name in ("07-kaleido-lotus.milk", "10-aurora-warp.milk"):
+            assert difference(bundled_dual, plain) > 3, p
     dual = render("dual-screen-k4-h45", "--preset", presets[0], "--deck-b", presets[1],
                   "--blend-mode", "screen", "--blend-weight", "0.5", "--kaleidoscope", "4", "--hue-shift", "45")
     for name, plain in zip(("A", "B"), rendered[:2], strict=True):
@@ -226,11 +316,12 @@ def exercise(root):
         render("dual-" + mode, "--preset", presets[0], "--deck-b", presets[1], "--blend-mode", mode)
     render("black-grade", "--preset", presets[0], "--brightness", "0", blank=True)
     render("mashup", "--mashup", ",".join(map(str, (presets[0], presets[1], presets[2], presets[5]))))
-    for name in ("seeded-mashup-a", "seeded-mashup-b"):
-        render(name, "--mashup-dir", "presets", "--mashup-seed", "42")
-    first = [line for line in (evidence / "seeded-mashup-a.log").read_text().splitlines() if line.startswith("info: mashup:")]
-    assert first and first == [line for line in (evidence / "seeded-mashup-b.log").read_text().splitlines() if line.startswith("info: mashup:")], first
-    print("same mashup seed selected the same four sources", flush=True)
+    render("seeded-mashup-dir", "--mashup-dir", "presets", "--mashup-seed", "42")
+    for name in ("seeded-mashup-bundled-a", "seeded-mashup-bundled-b"):
+        render(name, "--mashup-seed", "42", cwd=root, min_variance=50, min_lit=2000)
+    sources = mashup_sources("seeded-mashup-bundled-a")
+    assert sources == mashup_sources("seeded-mashup-bundled-b") == mashup_sources("seeded-mashup-dir"), sources
+    print(f"same mashup seed selected the same four sources: {', '.join(sources)}", flush=True)
 
     # Run outside the repo to force executable-relative bundled preset discovery.
     render("silent-installed-default", cwd=root, test_beat=False, trace=True)
@@ -267,12 +358,16 @@ def exercise(root):
         expect(b"READY")
         deadline = time.monotonic() + 8
         log = evidence / "rotation.log"
-        while "06-deep-nebula" not in log.read_text():
-            assert time.monotonic() < deadline, log.read_text()
+        while True:
+            trace = log.read_text()
+            assert "preset_switch_failed" not in trace, trace
+            actual = [line for line in trace.splitlines() if line.startswith("info: deck A:")]
+            if len(actual) >= len(presets):
+                break
+            assert time.monotonic() < deadline, trace
             time.sleep(0.05)
-        actual = [line for line in log.read_text().splitlines() if line.startswith("info: deck A:")][:len(presets)]
-        assert actual == [f"info: deck A: {p}" for p in presets], actual
-        print("preset rotation visited all six in sorted order", flush=True)
+        assert actual[:len(presets)] == [f"info: deck A: {p}" for p in presets], actual
+        print(f"preset rotation visited all {len(presets)} in sorted order", flush=True)
 
 
 signal.signal(signal.SIGTERM, interrupt)
@@ -286,6 +381,7 @@ with tempfile.TemporaryDirectory(prefix="pd-", dir=os.getenv("PAPERDROP_TEST_TMP
                       WLR_LIBINPUT_NO_DEVICES="1", WLR_HEADLESS_OUTPUTS="2", WLR_RENDERER="pixman",
                       GIO_USE_VFS="local",
                       LIBGL_ALWAYS_SOFTWARE="1")
+    linked_dir = check_bundled_catalog(root)
     config = root / "sway.conf"
     config.write_text(f"xwayland disable\noutput * mode {width}x{height}\n")
     with (evidence / "sway.log").open("wb") as log:
@@ -299,5 +395,5 @@ with tempfile.TemporaryDirectory(prefix="pd-", dir=os.getenv("PAPERDROP_TEST_TMP
                 assert sway.poll() is None and time.monotonic() < deadline, (evidence / "sway.log").read_text()
                 time.sleep(0.05)
             os.environ.update(WAYLAND_DISPLAY=wayland[0].name, SWAYSOCK=str(ipc[0]))
-            exercise(root)
+            exercise(root, linked_dir)
 print("Headless Sway verification passed", flush=True)

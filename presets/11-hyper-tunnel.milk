@@ -1,0 +1,90 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: outlined bulkheads and lights along a neon tunnel.
+
+[preset00]
+preset_name=11-hyper-tunnel
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.925
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=5
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.55
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=1.5
+fWarpScale=1.4
+fZoomExponent=1.0
+zoom=1.01
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.15
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bSpectrum=1
+wavecode_0_bUseDots=1
+wavecode_0_bAdditive=1
+wavecode_0_scaling=0.85
+wavecode_0_smoothing=0.5
+wavecode_0_r=1.0
+wavecode_0_g=0.42
+wavecode_0_b=0.12
+wavecode_0_a=0.33
+shapecode_0_enabled=1
+shapecode_0_sides=6
+shapecode_0_additive=1
+shapecode_0_num_inst=1
+shapecode_0_rad=0.055
+shapecode_0_r=0.35
+shapecode_0_g=0.65
+shapecode_0_b=1.0
+shapecode_0_a=0.26
+shapecode_0_a2=0.0
+shapecode_0_border_a=0.0
+wave_0_per_frame1=a = 0.16 + 0.27*min(bass,2);
+wave_0_per_point1=t = sample*6.283185 - time*0.37; d = 0.22 + 0.06*cos(t*6) + 0.09*value1; x = 0.5 + d*cos(t); y = 0.5 + (d + 0.08*value2)*sin(t);
+shape_0_per_frame1=x = 0.5 + 0.06*sin(time*0.43); y = 0.5 + 0.04*cos(time*0.47); rad = 0.055 + 0.03*min(bass,2); ang = time*0.27; a = 0.24 + 0.18*min(treb_att,2);
+per_frame_init_1=q1 = 0;
+per_frame_1=q1 = q1 + (0.34 + 0.98*min(bass,2))/max(fps,1);
+per_frame_2=zoom = 1.01 + 0.03*min(bass,2);
+per_frame_3=rot = 0.004*sin(time*0.53);
+per_pixel_1=zoom = zoom + 0.004*cos(rad*19 - time);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  float2 turn = float2(p.y, -p.x)*0.012*sin(time*0.9);
+warp_5=`  ret = GetMain(uv - p*(0.017 + 0.045*saturate(bass)) + turn);
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy / min(aspect.x, aspect.y);
+comp_4=`  p -= float2(0.063*sin(time*0.43), -0.042*cos(time*0.47));
+comp_5=`  float turn = 0.23*sin(time*0.45);
+comp_6=`  float2 wall = abs(float2(dot(p,float2(cos(turn),-sin(turn))), dot(p,float2(sin(turn),cos(turn)))));
+comp_7=`  float r = max(max(wall.x,wall.y), 0.707107*(wall.x+wall.y));
+comp_8=`  float kick = saturate(bass*0.6);
+comp_9=`  float depth = 1.08/(r+0.065);
+comp_10=`  float z = depth + 0.69*time + q1;
+comp_11=`  float fog = smoothstep(0.025,0.255,r);
+comp_12=`  float beam = exp(-abs(frac(z)-0.5)*(17.0-6.0*kick));
+comp_13=`  float theta = atan2(p.y,p.x+0.00001) - turn;
+comp_14=`  float rail = pow(0.5+0.5*cos(8.0*theta),18.0);
+comp_15=`  float markers = pow(0.5+0.5*cos(16.0*theta + 3.14159),28.0)*pow(0.5+0.5*cos(z*3.14159),11.0);
+comp_16=`  float3 cyan = float3(0.10,0.68,1.0);
+comp_17=`  float3 amber = float3(1.0,0.43,0.10);
+comp_18=`  float3 panel = lerp(cyan, amber, smoothstep(-0.27,0.27,cos(theta*4.0)));
+comp_19=`  float3 col = float3(0.021,0.023,0.064) + panel*fog*(0.08 + 0.70*beam + 0.22*rail);
+comp_20=`  col += amber*markers*fog*(0.44+0.37*kick) + cyan*0.75*exp(-22.0*r);
+comp_21=`  ret = col + GetMain(uv)*(0.16 + 0.14*kick);
+comp_22=`}

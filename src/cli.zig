@@ -6,22 +6,30 @@ const audio = @import("audio.zig");
 
 pub const usage =
     \\paperdrop [--output NAME] [--fps 1..240] [--screensaver [--dismiss-on-input]]
-    \\  [--preset PATH | --preset-dir DIR | --mashup MOTION,OVERLAYS,WARP,COMP |
-    \\   --mashup-dir DIR [--mashup-seed U64]] [--preset-duration SECONDS]
-    \\  [--deck-b PATH] [--blend-mode mix|add|screen|multiply|difference|luma-key|wipe]
+    \\  [--preset PATH | --bundled-preset FILENAME | --preset-dir DIR |
+    \\   --mashup MOTION,OVERLAYS,WARP,COMP | --mashup-dir DIR [--mashup-seed U64] |
+    \\   --mashup-seed U64] [--preset-duration SECONDS]
+    \\  [--deck-b PATH | --deck-b-bundled FILENAME]
+    \\  [--blend-mode mix|add|screen|multiply|difference|luma-key|wipe]
     \\  [--blend-weight 0..1] [--kaleidoscope 1|2|4|6] [--hue-shift DEGREES]
     \\  [--saturation 0..2] [--brightness 0..2] [--beat-sensitivity FLOAT]
     \\  [--audio [--audio-source desktop|mic] | --test-beat]
     \\  [--status-fd FD | --export-still-png PATH [--width PX] [--height PX] [--frames N]]
-    \\  [--help | --version]
+    \\paperdrop --list-bundled-presets
+    \\paperdrop --help | --version
+    \\Bundled selectors take .milk basenames. A seed without DIR uses bundled presets.
+    \\--list-bundled-presets must be used alone. It lists basenames without rendering.
     \\
 ;
 
 pub const Options = struct {
     preset: ?[]const u8 = null,
+    bundled_preset: ?[]const u8 = null,
     preset_dir: ?[]const u8 = null,
     preset_duration: f64 = 30,
     deck_b: ?[]const u8 = null,
+    deck_b_bundled: ?[]const u8 = null,
+    list_bundled_presets: bool = false,
     mashup: ?[4][]const u8 = null,
     mashup_dir: ?[]const u8 = null,
     mashup_seed: ?u64 = null,
@@ -41,6 +49,13 @@ pub const Options = struct {
     frames: u32 = 30,
 
     pub fn parse(args: []const []const u8) !Options {
+        // Check before --help and --version can return early in either order.
+        for (args) |arg| {
+            if (eq(u8, arg, "--list-bundled-presets")) {
+                if (args.len != 1) return error.ConflictingListOptions;
+                return .{ .list_bundled_presets = true };
+            }
+        }
         var opts: Options = .{};
         var weight: ?f32 = null;
         var source_set = false;
@@ -57,16 +72,24 @@ pub const Options = struct {
                 }
             }
             i += 1;
-            if (i == args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) return error.MissingValue;
+            if (i == args.len or args[i].len == 0) return error.MissingValue;
             const value = args[i];
+            if (std.mem.startsWith(u8, value, "--") and
+                !((eq(u8, key, "--bundled-preset") or eq(u8, key, "--deck-b-bundled")) and validBundledBasename(value))) return error.MissingValue;
             if (eq(u8, key, "--preset")) {
                 opts.preset = value;
+            } else if (eq(u8, key, "--bundled-preset")) {
+                if (!validBundledBasename(value)) return error.InvalidBundledBasename;
+                opts.bundled_preset = value;
             } else if (eq(u8, key, "--preset-dir")) {
                 opts.preset_dir = value;
             } else if (eq(u8, key, "--preset-duration")) {
                 opts.preset_duration = try bounded(f64, value, 0.001, 1e9);
             } else if (eq(u8, key, "--deck-b")) {
                 opts.deck_b = value;
+            } else if (eq(u8, key, "--deck-b-bundled")) {
+                if (!validBundledBasename(value)) return error.InvalidBundledBasename;
+                opts.deck_b_bundled = value;
             } else if (eq(u8, key, "--mashup")) {
                 var paths: [4][]const u8 = undefined;
                 var parts = std.mem.splitScalar(u8, value, ',');
@@ -123,18 +146,28 @@ pub const Options = struct {
             } else return error.UnknownOption;
         }
         var selections: usize = 0;
-        inline for (.{ opts.preset, opts.preset_dir, opts.mashup, opts.mashup_dir }) |selection| {
+        inline for (.{ opts.preset, opts.bundled_preset, opts.preset_dir, opts.mashup, opts.mashup_dir }) |selection| {
             selections += @intFromBool(selection != null);
         }
-        if (selections > 1 or (opts.mashup_seed != null and opts.mashup_dir == null)) return error.ConflictingPresetOptions;
+        if (opts.mashup_seed != null and opts.mashup_dir == null) selections += 1;
+        if (selections > 1 or (opts.deck_b != null and opts.deck_b_bundled != null)) return error.ConflictingPresetOptions;
         if ((opts.audio and opts.test_beat) or (source_set and !opts.audio)) return error.ConflictingAudioOptions;
         if (opts.dismiss and !opts.screensaver) return error.DismissRequiresScreensaver;
         if (opts.still != null and (opts.status_fd != null or opts.output != null or opts.screensaver)) return error.ConflictingExportOptions;
         if (still_options and opts.still == null) return error.ConflictingExportOptions;
-        opts.fx.weight = weight orelse (if (opts.deck_b != null) @as(f32, 0.5) else 0);
+        opts.fx.weight = weight orelse (if (opts.deck_b != null or opts.deck_b_bundled != null) @as(f32, 0.5) else 0);
         return opts;
     }
 };
+
+pub fn validBundledBasename(name: []const u8) bool {
+    if (!std.mem.endsWith(u8, name, ".milk") or std.mem.indexOfAny(u8, name, "/\\") != null or
+        std.mem.indexOf(u8, name, "..") != null) return false;
+    const utf8 = std.unicode.Utf8View.init(name) catch return false;
+    var it = utf8.iterator();
+    while (it.nextCodepoint()) |cp| if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return false;
+    return true;
+}
 
 fn bounded(comptime T: type, s: []const u8, min: T, max: T) !T {
     const n = try std.fmt.parseFloat(T, s);
@@ -166,4 +199,56 @@ test "CLI rejects ambiguous audio, preset and export inputs" {
     try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--fps", "241" }));
     try std.testing.expectError(error.InvalidStatusFd, Options.parse(&.{ "--status-fd", "2" }));
     try std.testing.expectError(error.ConflictingExportOptions, Options.parse(&.{ "--status-fd", "3", "--export-still-png", "a.png" }));
+}
+
+test "CLI recognizes bundled catalog and both deck selectors" {
+    try std.testing.expect((try Options.parse(&.{"--list-bundled-presets"})).list_bundled_presets);
+    const dual = try Options.parse(&.{ "--bundled-preset", "10-aurora-warp.milk", "--deck-b-bundled", "07-kaleido-lotus.milk" });
+    try std.testing.expectEqualStrings("10-aurora-warp.milk", dual.bundled_preset.?);
+    try std.testing.expectEqualStrings("07-kaleido-lotus.milk", dual.deck_b_bundled.?);
+    try std.testing.expectEqual(@as(f32, 0.5), dual.fx.weight);
+    try std.testing.expectEqual(@as(f32, 0.25), (try Options.parse(&.{ "--deck-b-bundled", "--foo.milk", "--blend-weight", "0.25" })).fx.weight);
+    try std.testing.expectError(error.ConflictingPresetOptions, Options.parse(&.{ "--deck-b-bundled", "b.milk", "--deck-b", "b.milk" }));
+}
+
+test "CLI rejects unsafe bundled basenames in either deck" {
+    for ([_][]const u8{ "--bundled-preset", "--deck-b-bundled" }) |flag| {
+        try std.testing.expectError(error.MissingValue, Options.parse(&.{flag}));
+        for ([_][]const u8{ "../foo.milk", "/foo.milk", "sub/foo.milk", "sub\\foo.milk", "foo..bar.milk", "foo\n.milk", "foo\x7f.milk", "foo\u{85}.milk", "foo.txt" }) |bad| {
+            try std.testing.expectError(error.InvalidBundledBasename, Options.parse(&.{ flag, bad }));
+        }
+    }
+}
+
+test "CLI requires bundled catalog listing to stand alone in either order" {
+    const list = "--list-bundled-presets";
+    const only_list = [_][]const u8{list};
+    inline for (.{
+        [_][]const u8{ "--fps", "60" },
+        [_][]const u8{"--audio"},
+        [_][]const u8{ "--export-still-png", "out.png" },
+        [_][]const u8{ "--status-fd", "3" },
+        [_][]const u8{ "--preset", "a.milk" },
+        [_][]const u8{"--help"},
+        [_][]const u8{"--version"},
+        only_list,
+    }) |other| {
+        try std.testing.expectError(error.ConflictingListOptions, Options.parse(&(only_list ++ other)));
+        try std.testing.expectError(error.ConflictingListOptions, Options.parse(&(other ++ only_list)));
+    }
+}
+
+test "CLI accepts stand-alone mashup seeds and rejects competing Deck A sources" {
+    const standalone = try Options.parse(&.{ "--mashup-seed", "18446744073709551615" });
+    try std.testing.expectEqual(std.math.maxInt(u64), standalone.mashup_seed.?);
+    try std.testing.expect(standalone.mashup_dir == null);
+    const directory = try Options.parse(&.{ "--mashup-dir", "presets", "--mashup-seed", "0" });
+    try std.testing.expectEqual(@as(u64, 0), directory.mashup_seed.?);
+    try std.testing.expectEqualStrings("presets", directory.mashup_dir.?);
+    for ([_][2][]const u8{ .{ "--preset", "a.milk" }, .{ "--preset-dir", "presets" }, .{ "--mashup", "a,b,c,d" } }) |selection| {
+        try std.testing.expectError(error.ConflictingPresetOptions, Options.parse(&.{ "--mashup-seed", "42", selection[0], selection[1] }));
+        try std.testing.expectError(error.ConflictingPresetOptions, Options.parse(&.{ selection[0], selection[1], "--bundled-preset", "a.milk" }));
+    }
+    try std.testing.expectError(error.ConflictingPresetOptions, Options.parse(&.{ "--bundled-preset", "a.milk", "--mashup-dir", "presets" }));
+    try std.testing.expectError(error.ConflictingPresetOptions, Options.parse(&.{ "--bundled-preset", "a.milk", "--mashup-seed", "42" }));
 }

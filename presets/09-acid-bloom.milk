@@ -1,0 +1,93 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: bioluminescent cell walls and fluorescent cores.
+
+[preset00]
+preset_name=09-acid-bloom
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.95
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=2
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.65
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=1.2
+fWarpScale=1.8
+fZoomExponent=1.0
+zoom=0.997
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.35
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bSpectrum=1
+wavecode_0_bUseDots=1
+wavecode_0_bAdditive=1
+wavecode_0_scaling=1.2
+wavecode_0_smoothing=0.45
+wavecode_0_r=0.30
+wavecode_0_g=1.0
+wavecode_0_b=0.64
+wavecode_0_a=0.34
+shapecode_0_enabled=1
+shapecode_0_sides=36
+shapecode_0_additive=1
+shapecode_0_num_inst=1
+shapecode_0_rad=0.12
+shapecode_0_r=0.23
+shapecode_0_g=0.90
+shapecode_0_b=0.42
+shapecode_0_a=0.22
+shapecode_0_a2=0.0
+shapecode_0_border_a=0.0
+wave_0_per_frame1=a = 0.20 + 0.24*min(bass_att,2);
+wave_0_per_point1=t = sample*19 + time*0.5; d = 0.045 + 0.36*sample + 0.10*value1; x = 0.5 + d*cos(t); y = 0.5 + (d + 0.08*value2)*sin(t);
+shape_0_per_frame1=x = 0.5 + 0.14*cos(time*0.7); y = 0.5 + 0.10*sin(time*0.52); rad = 0.10 + 0.055*min(bass,2); a = 0.22 + 0.12*min(bass_att,2);
+per_frame_1=zoom = 0.997 + 0.026*min(bass,2);
+per_frame_2=warp = 0.30 + 0.16*min(mid_att,2);
+per_pixel_1=zoom = zoom + 0.008*sin(13*rad - time*1.5);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  float2 drift = float2(sin(21.0*p.y + time*1.8), sin(18.0*p.x - time*1.2));
+warp_5=`  ret = GetMain(uv + drift*0.008 - p*0.028*saturate(bass));
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy / min(aspect.x, aspect.y);
+comp_4=`  float pulse = saturate(0.55*bass);
+comp_5=`  float t = time*0.72;
+comp_6=`  float2 q = p*(6.4 - 0.80*pulse) + float2(t*0.21, -t*0.18);
+comp_7=`  q += 0.25*float2(sin(q.y*1.9 + t), sin(q.x*1.6 - t*0.79));
+comp_8=`  float2 period = float2(1.0, 1.73205);
+comp_9=`  float2 stagger = period*0.5;
+comp_10=`  float2 aCell = frac(q/period + 0.5)*period - stagger;
+comp_11=`  float2 bCell = frac((q-stagger)/period + 0.5)*period - stagger;
+comp_12=`  float2 cell = dot(aCell,aCell) < dot(bCell,bCell) ? aCell : bCell;
+comp_13=`  float2 cellId = q - cell;
+comp_14=`  float seed = frac(sin(dot(cellId,float2(15.27,8.81)))*4375.43);
+comp_15=`  float2 fold = abs(cell);
+comp_16=`  float edge = 2.0*max(fold.x, dot(fold, float2(0.5, 0.866025)));
+comp_17=`  float membrane = exp(-19.0*abs(edge-0.88));
+comp_18=`  float2 nucleus = cell - 0.12*float2(cos(t+seed*6.28), sin(t*0.83+seed*6.28));
+comp_19=`  float glow = exp(-dot(nucleus,nucleus)*(18.0 - 7.0*pulse));
+comp_20=`  float specks = pow(0.5 + 0.5*sin(55.0*cell.x + 3.0*sin(34.0*cell.y+t)), 7.0);
+comp_21=`  float metabolism = 0.68 + 0.15*sin(t*2.2 + seed*6.28) + 0.40*pulse;
+comp_22=`  float3 cold = lerp(float3(0.03,0.92,0.74), float3(0.07,0.53,1.0), seed);
+comp_23=`  float3 hot = lerp(float3(0.14,1.0,0.34), float3(0.99,0.08,0.69), smoothstep(0.27,0.72,seed));
+comp_24=`  float3 col = float3(0.018,0.035,0.048) + cold*(0.52*membrane + 0.07*specks);
+comp_25=`  col += hot*metabolism*(0.73*glow + 0.12*(1.0-edge));
+comp_26=`  ret = col + GetMain(uv)*(0.17 + 0.12*pulse);
+comp_27=`}

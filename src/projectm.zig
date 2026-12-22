@@ -5,33 +5,57 @@ const audio = @import("audio.zig");
 const dna = @import("mashup.zig");
 const c = @cImport(@cInclude("projectM-4/projectM.h"));
 const alloc = std.heap.c_allocator;
+const posix = std.posix;
+const PathKind = enum { external, bundled };
+
+pub const Catalog = struct {
+    dir: std.fs.Dir,
+    names: []const [:0]const u8,
+
+    pub fn close(self: Catalog) void {
+        var dir = self.dir;
+        dir.close();
+    }
+};
 
 pub const Library = struct {
     paths: []const [:0]const u8 = &.{},
+    paths_kind: PathKind = .external,
     splice: ?[:0]const u8 = null,
     deck_b: ?[:0]const u8 = null,
+    deck_b_kind: PathKind = .external,
+    catalog: ?Catalog = null,
 
-    // All allocations live in the caller's arena, shared by output scenes.
+    // The caller owns the catalog handle and arena. Scenes borrow both.
     pub fn load(a: std.mem.Allocator, opts: cli.Options) !Library {
         var lib: Library = .{};
+        errdefer lib.deinit();
+        const needs_bundled_a = opts.preset == null and opts.preset_dir == null and opts.mashup == null and opts.mashup_dir == null;
+        if (needs_bundled_a or opts.deck_b_bundled != null) lib.catalog = try bundled(a);
+        const bundled_names = if (lib.catalog) |catalog| catalog.names else &.{};
+        if (needs_bundled_a) lib.paths_kind = .bundled;
         if (opts.deck_b) |path| lib.deck_b = try checkedPath(a, path);
-        if (opts.preset) |path| {
+        if (opts.deck_b_bundled) |name| {
+            lib.deck_b = try selectBundled(bundled_names, name);
+            lib.deck_b_kind = .bundled;
+        }
+        if (opts.preset != null or opts.bundled_preset != null) {
             const paths = try a.alloc([:0]const u8, 1);
-            paths[0] = try checkedPath(a, path);
+            paths[0] = if (opts.preset) |path| try checkedPath(a, path) else try selectBundled(bundled_names, opts.bundled_preset.?);
             lib.paths = paths;
-        } else if (opts.mashup != null or opts.mashup_dir != null) {
+        } else if (opts.mashup != null or opts.mashup_dir != null or opts.mashup_seed != null) {
             var paths: [4][]const u8 = undefined;
             if (opts.mashup) |given| {
                 paths = given;
             } else {
-                const files = try scan(a, opts.mashup_dir.?);
+                const files = if (opts.mashup_dir) |dir| try scanExternal(a, dir) else bundled_names;
                 var prng = std.Random.DefaultPrng.init(opts.mashup_seed orelse std.crypto.random.int(u64));
                 for (&paths) |*path| path.* = files[prng.random().uintLessThan(usize, files.len)];
             }
             var source: [4]dna.LoadedPreset = undefined;
             for (paths, 0..) |path, i| {
                 try checkExtension(path);
-                source[i] = dna.loadFile(a, path) catch |err| {
+                source[i] = loadMashupSource(a, path, lib.bundledDir(lib.paths_kind)) catch |err| {
                     std.log.err("cannot read mashup source '{s}': {s}", .{ path, @errorName(err) });
                     return err;
                 };
@@ -46,11 +70,41 @@ pub const Library = struct {
             lib.splice = try a.dupeZ(u8, merged);
             std.log.info("mashup: {s}, {s}, {s}, {s}", .{ paths[0], paths[1], paths[2], paths[3] });
         } else {
-            lib.paths = if (opts.preset_dir) |dir| try scan(a, dir) else try bundled(a);
+            lib.paths = if (opts.preset_dir) |dir| try scanExternal(a, dir) else bundled_names;
         }
         return lib;
     }
+
+    pub fn bundledDir(self: Library, kind: PathKind) ?std.fs.Dir {
+        return if (kind == .bundled) self.catalog.?.dir else null;
+    }
+
+    pub fn deinit(self: Library) void {
+        if (self.catalog) |catalog| catalog.close();
+    }
 };
+
+fn loadMashupSource(a: std.mem.Allocator, path: []const u8, bundled_dir: ?std.fs.Dir) !dna.LoadedPreset {
+    const dir = bundled_dir orelse return dna.loadFile(a, path);
+    const file = try openBundled(dir, path);
+    defer file.close();
+    return dna.loadOpenFile(a, file);
+}
+
+fn openBundled(dir: std.fs.Dir, name: []const u8) !std.fs.File {
+    if (!cli.validBundledBasename(name)) return error.InvalidBundledBasename;
+    // Keep both directory and file identity stable if their paths change.
+    const file: std.fs.File = .{
+        .handle = try posix.openat(dir.fd, name, .{
+            .NOFOLLOW = true,
+            .NONBLOCK = true, // A replacement FIFO must not stall startup or rotation.
+            .CLOEXEC = true,
+        }, 0),
+    };
+    errdefer file.close();
+    if ((try file.stat()).kind != .file) return error.NotRegularFile;
+    return file;
+}
 
 fn checkExtension(path: []const u8) !void {
     if (!std.ascii.endsWithIgnoreCase(path, ".milk")) {
@@ -70,19 +124,46 @@ fn checkedPath(a: std.mem.Allocator, path: []const u8) ![:0]const u8 {
     return try a.dupeZ(u8, path);
 }
 
-fn scan(a: std.mem.Allocator, path: []const u8) ![]const [:0]const u8 {
+fn selectBundled(names: []const [:0]const u8, name: []const u8) ![:0]const u8 {
+    for (names) |entry| {
+        if (std.mem.eql(u8, entry, name)) return entry;
+    }
+    std.log.err("bundled preset '{s}' not found; see --list-bundled-presets", .{name});
+    return error.BundledPresetNotFound;
+}
+
+fn scanExternal(a: std.mem.Allocator, path: []const u8) ![]const [:0]const u8 {
     var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
     defer dir.close();
+    return scan(a, dir, path);
+}
+
+fn openCatalog(a: std.mem.Allocator, parent: std.fs.Dir, path: []const u8) !Catalog {
+    var dir = try parent.openDir(path, .{ .iterate = true });
+    errdefer dir.close();
+    return .{ .dir = dir, .names = try scan(a, dir, null) };
+}
+
+// Bundled entries are basenames; only external entries retain full paths.
+fn scan(a: std.mem.Allocator, dir: std.fs.Dir, external_path: ?[]const u8) ![]const [:0]const u8 {
     var files: std.ArrayList([:0]const u8) = .empty;
     var it = dir.iterate();
     while (try it.next()) |entry| {
-        if (!std.ascii.endsWithIgnoreCase(entry.name, ".milk")) continue;
-        switch (entry.kind) {
-            .file => {},
-            .sym_link, .unknown => if ((dir.statFile(entry.name) catch continue).kind != .file) continue,
-            else => continue,
-        }
-        try files.append(a, try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ path, entry.name }, 0));
+        const name = if (external_path) |path| external: {
+            if (!std.ascii.endsWithIgnoreCase(entry.name, ".milk")) continue;
+            switch (entry.kind) {
+                .file => {},
+                .sym_link, .unknown => if ((dir.statFile(entry.name) catch continue).kind != .file) continue,
+                else => continue,
+            }
+            break :external try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ path, entry.name }, 0);
+        } else bundled_entry: {
+            if (!cli.validBundledBasename(entry.name)) continue;
+            const stat = posix.fstatat(dir.fd, entry.name, posix.AT.SYMLINK_NOFOLLOW) catch continue;
+            if (!posix.S.ISREG(stat.mode)) continue;
+            break :bundled_entry try a.dupeZ(u8, entry.name);
+        };
+        try files.append(a, name);
     }
     if (files.items.len == 0) return error.NoMilkPresets;
     const Sort = struct {
@@ -94,19 +175,20 @@ fn scan(a: std.mem.Allocator, path: []const u8) ![]const [:0]const u8 {
     return files.items;
 }
 
-fn bundled(a: std.mem.Allocator) ![]const [:0]const u8 {
+pub fn bundled(a: std.mem.Allocator) !Catalog {
     const override = std.process.getEnvVarOwned(a, "PAPERDROP_PRESETS_DIR") catch |err| switch (err) {
         error.EnvironmentVariableNotFound => null,
         else => return err,
     };
-    if (override) |path| return scan(a, path) catch |err| {
+    const cwd = std.fs.cwd();
+    if (override) |path| return openCatalog(a, cwd, path) catch |err| {
         std.log.err("PAPERDROP_PRESETS_DIR '{s}': {s}", .{ path, @errorName(err) });
         return err;
     };
     const exe = try std.fs.selfExeDirPathAlloc(a);
     const installed = try std.fs.path.join(a, &.{ exe, "../share/paperdrop/presets" });
-    return scan(a, installed) catch |err| switch (err) {
-        error.FileNotFound, error.NoMilkPresets => scan(a, "presets") catch |cwd_err| {
+    return openCatalog(a, cwd, installed) catch |err| switch (err) {
+        error.FileNotFound, error.NoMilkPresets => openCatalog(a, cwd, "presets") catch |cwd_err| {
             std.log.err("no bundled presets found; use --preset, --preset-dir, or PAPERDROP_PRESETS_DIR", .{});
             return cwd_err;
         },
@@ -142,10 +224,37 @@ pub const Deck = struct {
         });
     }
 
-    pub fn load(self: *Deck, value: [:0]const u8, memory: bool) !void {
+    pub fn loadPath(self: *Deck, path: [:0]const u8, bundled_dir: ?std.fs.Dir) !void {
+        if (bundled_dir) |dir| {
+            self.loadBundledPath(dir, path) catch |err| {
+                if (err != error.PresetSwitchFailed) std.log.err("cannot load bundled preset '{s}': {s}", .{ path, @errorName(err) });
+                return err;
+            };
+            return;
+        }
         const before = self.failures;
-        self.current = if (memory) "mashup" else value;
-        if (memory) c.projectm_load_preset_data(self.handle, value.ptr, false) else c.projectm_load_preset_file(self.handle, value.ptr, false);
+        self.current = path;
+        c.projectm_load_preset_file(self.handle, path.ptr, false);
+        try self.finishLoad(before);
+    }
+
+    fn loadBundledPath(self: *Deck, dir: std.fs.Dir, path: [:0]const u8) !void {
+        const file = try openBundled(dir, path);
+        defer file.close();
+        const data = try file.readToEndAllocOptions(alloc, dna.max_preset_bytes, null, .of(u8), 0);
+        defer alloc.free(data);
+        if (std.mem.indexOfScalar(u8, data, 0) != null) return error.InvalidPresetData;
+        try self.loadData(path, data);
+    }
+
+    pub fn loadData(self: *Deck, name: []const u8, data: [:0]const u8) !void {
+        const before = self.failures;
+        self.current = name;
+        c.projectm_load_preset_data(self.handle, data.ptr, false);
+        try self.finishLoad(before);
+    }
+
+    fn finishLoad(self: *Deck, before: u64) !void {
         if (self.failures != before) return error.PresetSwitchFailed;
         std.log.info("deck {s}: {s}", .{ self.label, self.current });
     }
@@ -174,3 +283,48 @@ pub const Deck = struct {
         }
     }
 };
+
+test "bundled loader refuses a regular file replaced by a symlink after discovery" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "source.milk", .data = "[preset00]\nzoom=1\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "target.milk", .data = "[preset00]\nzoom=2\n" });
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, "source.milk");
+    defer std.testing.allocator.free(path);
+    const regular = try openBundled(tmp.dir, "source.milk");
+    regular.close();
+    try tmp.dir.deleteFile("source.milk");
+    try tmp.dir.symLink("target.milk", "source.milk", .{});
+    try std.testing.expectError(error.SymLinkLoop, openBundled(tmp.dir, "source.milk"));
+    try std.testing.expectError(error.SymLinkLoop, loadMashupSource(std.testing.allocator, "source.milk", tmp.dir));
+    var external = try loadMashupSource(std.testing.allocator, path, null);
+    defer external.deinit();
+    try std.testing.expectEqualStrings("zoom=2", external.dna.motion_lines[0]);
+}
+
+test "bundled loader keeps the original catalog when its path is replaced" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makeDir("catalog");
+    try tmp.dir.makeDir("replacement");
+    const original = "[preset00]\nzoom=1\n";
+    const replacement = "[preset00]\nzoom=2\n";
+    try tmp.dir.writeFile(.{ .sub_path = "catalog/seed.milk", .data = original });
+    try tmp.dir.writeFile(.{ .sub_path = "replacement/seed.milk", .data = replacement });
+    const catalog = try openCatalog(arena.allocator(), tmp.dir, "catalog");
+    defer catalog.close();
+    const name = try selectBundled(catalog.names, "seed.milk");
+
+    try tmp.dir.rename("catalog", "original");
+    try tmp.dir.symLink("replacement", "catalog", .{ .is_directory = true });
+
+    const by_path = try tmp.dir.readFileAlloc(a, "catalog/seed.milk", 1024);
+    defer a.free(by_path);
+    try std.testing.expectEqualStrings(replacement, by_path);
+    var pinned = try loadMashupSource(a, name, catalog.dir);
+    defer pinned.deinit();
+    try std.testing.expectEqualStrings(original, pinned.source);
+}

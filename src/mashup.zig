@@ -875,9 +875,19 @@ pub const LoadedPreset = struct {
     }
 };
 
+pub const max_preset_bytes = 8 * 1024 * 1024;
+
 /// Reads one `.milk` preset from disk (max 8 MiB) and parses it.
 pub fn loadFile(allocator: std.mem.Allocator, path: []const u8) !LoadedPreset {
-    const source = try std.fs.cwd().readFileAlloc(allocator, path, 8 * 1024 * 1024);
+    return parseOwned(allocator, try std.fs.cwd().readFileAlloc(allocator, path, max_preset_bytes));
+}
+
+/// Reads from an already opened file; the caller retains ownership of the handle.
+pub fn loadOpenFile(allocator: std.mem.Allocator, file: std.fs.File) !LoadedPreset {
+    return parseOwned(allocator, try file.readToEndAlloc(allocator, max_preset_bytes));
+}
+
+fn parseOwned(allocator: std.mem.Allocator, source: []u8) !LoadedPreset {
     errdefer allocator.free(source);
     const dna = try parse(allocator, source);
     return .{ .source = source, .dna = dna, .allocator = allocator };
