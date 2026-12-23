@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Opt-in fault injection; run only against the private Sway fixture. */
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <EGL/egl.h>
 #include <projectM-4/projectM.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +25,62 @@ static struct {
 static unsigned callback_count;
 static unsigned smooth_loads;
 
+projectm_handle projectm_create(void)
+{
+    projectm_handle (*next)(void) = dlsym(RTLD_NEXT, "projectm_create");
+    projectm_handle handle = next();
+    if (getenv("PD_TEST_DECK_RESOURCES")) {
+        if (eglGetCurrentContext() == EGL_NO_CONTEXT) abort();
+        if (handle) fprintf(stderr, "fixture resource: deck + %p\n", (void *)handle);
+    }
+    return handle;
+}
+
+void projectm_destroy(projectm_handle instance)
+{
+    void (*next)(projectm_handle) = dlsym(RTLD_NEXT, "projectm_destroy");
+    next(instance);
+    if (getenv("PD_TEST_DECK_RESOURCES")) {
+        if (eglGetCurrentContext() == EGL_NO_CONTEXT) abort();
+        fprintf(stderr, "fixture resource: deck - %p\n", (void *)instance);
+    }
+    for (unsigned i = 0; i < callback_count; ++i) {
+        if (switch_callbacks[i].handle == instance) {
+            switch_callbacks[i] = switch_callbacks[--callback_count];
+            break;
+        }
+    }
+}
+
+static void gl_resources(void *caller, const char *kind, char action, int n, const unsigned int *names)
+{
+    Dl_info info;
+    if (!getenv("PD_TEST_DECK_RESOURCES") || !dladdr(caller, &info)) return;
+    const char *name = strrchr(info.dli_fname, '/');
+    name = name ? name + 1 : info.dli_fname;
+    /* Only count compositor resources, not projectM internals. */
+    if (strcmp(name, "paperdrop") && strcmp(name, ".paperdrop-wrapped")) return;
+    if (eglGetCurrentContext() == EGL_NO_CONTEXT) abort();
+    for (int i = 0; i < n; ++i) fprintf(stderr, "fixture resource: %s %c %u\n", kind, action, names[i]);
+}
+
+#define GEN_GL(fn, kind) \
+    void fn(int n, unsigned int *names) { \
+        void (*next)(int, unsigned int *) = dlsym(RTLD_NEXT, #fn); \
+        next(n, names); \
+        gl_resources(__builtin_return_address(0), kind, '+', n, names); \
+    }
+#define DEL_GL(fn, kind) \
+    void fn(int n, const unsigned int *names) { \
+        void (*next)(int, const unsigned int *) = dlsym(RTLD_NEXT, #fn); \
+        next(n, names); \
+        gl_resources(__builtin_return_address(0), kind, '-', n, names); \
+    }
+GEN_GL(glGenFramebuffers, "fbo")
+DEL_GL(glDeleteFramebuffers, "fbo")
+GEN_GL(glGenTextures, "texture")
+DEL_GL(glDeleteTextures, "texture")
+
 void projectm_set_preset_switch_failed_event_callback(projectm_handle instance,
                                                       projectm_preset_switch_failed_event callback, void *user)
 {
@@ -40,8 +98,16 @@ void projectm_set_preset_switch_failed_event_callback(projectm_handle instance,
 void projectm_load_preset_data(projectm_handle instance, const char *data, bool smooth)
 {
     void (*next)(projectm_handle, const char *, bool) = dlsym(RTLD_NEXT, "projectm_load_preset_data");
+    if (getenv("PD_TEST_PRESET_BYTES")) {
+        size_t size = strlen(data);
+        uint64_t hash = UINT64_C(14695981039346656037);
+        for (size_t i = 0; i < size; ++i) hash = (hash ^ (unsigned char)data[i]) * UINT64_C(1099511628211);
+        fprintf(stderr, "fixture source: %zu %016" PRIx64 "\n", size, hash);
+    }
     const char *fail_on = getenv("PD_TEST_FAIL_SMOOTH_LOAD");
-    if (fail_on && smooth && ++smooth_loads == strtoul(fail_on, NULL, 10)) {
+    const char *also_match_hard = getenv("PD_TEST_FAIL_LOAD_CONTAINS");
+    if (fail_on && (smooth || (also_match_hard && strstr(data, also_match_hard))) &&
+            ++smooth_loads == strtoul(fail_on, NULL, 10)) {
         for (unsigned i = 0; i < callback_count; ++i) {
             if (switch_callbacks[i].handle == instance) {
                 switch_callbacks[i].callback("fixture", "injected second-output load failure", switch_callbacks[i].user);

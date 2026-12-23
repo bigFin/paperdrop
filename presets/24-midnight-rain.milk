@@ -1,0 +1,77 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: rain streaks, reflected signs and neon puddle rings.
+
+[preset00]
+preset_name=24-midnight-rain
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.954
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.73
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.76
+fWarpScale=1.06
+fZoomExponent=1.0
+zoom=1.011
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.050
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.25
+wavecode_0_g=0.67
+wavecode_0_b=0.97
+shapecode_0_enabled=1
+shapecode_0_sides=40
+shapecode_0_additive=1
+shapecode_0_rad=0.08
+shapecode_0_r=0.82
+shapecode_0_g=0.24
+shapecode_0_b=0.85
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.11 + 0.23*min(treb_att,2);
+wave_0_per_point1=t = sample*6.283185; x = 0.34 + (0.23+0.044*value1)*cos(t); y = 0.31 + (0.043+0.039*value2)*sin(t);
+shape_0_per_frame1=x = 0.66; y = 0.28; rad = 0.055 + 0.038*min(treb_att,2); a = 0.16;
+per_frame_1=zoom = 1.011 + 0.012*min(bass_att,2);
+per_frame_2=rot = 0.002*sin(time*0.49);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv-0.5;
+warp_4=`  ret = GetMain(uv+float2(0.003*sin(p.y*28.0-time*2.2),-0.018-0.008*saturate(treb_att)));
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv-0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*1.13;
+comp_5=`  float hit = saturate(treb_att*0.65+mid_att*0.2);
+comp_6=`  float dropX = 63.0*(uv.x+0.13*uv.y);
+comp_7=`  float lane = floor(dropX);
+comp_8=`  float seed = frac(sin(lane*12.9898+7.2)*4375.58);
+comp_9=`  float drop = frac(3.0*uv.y-(1.3+seed)*t+47.1*seed);
+comp_10=`  float rain = exp(-29.0*abs(frac(dropX)-0.5))*smoothstep(0.0,0.055,drop)*exp(-8.0*drop);
+comp_11=`  float2 floorPos = float2(p.x,(p.y-0.24)*2.5);
+comp_12=`  float r1 = length(floorPos+float2(0.30,-0.12));
+comp_13=`  float r2 = length(floorPos-float2(0.34,0.21));
+comp_14=`  float rings1 = pow(0.5+0.5*cos(57.0*r1-7.0*t),11.0)*exp(-3.3*r1);
+comp_15=`  float rings2 = pow(0.5+0.5*cos(49.0*r2-8.5*t),13.0)*exp(-3.5*r2);
+comp_16=`  float signGlow = exp(-9.0*abs(p.x+0.36+0.024*sin(27.0*p.y-t)))*exp(-2.4*abs(p.y+0.13));
+comp_17=`  float3 col = float3(0.028,0.025,0.108)+float3(0.36,0.09,0.56)*signGlow;
+comp_18=`  col += float3(0.12,0.66,0.97)*(0.7*rings1+rain*(0.54+0.58*hit));
+comp_19=`  col += float3(0.74,0.18,0.76)*rings2*(0.7+0.45*hit);
+comp_20=`  ret = col + GetMain(uv)*0.15;
+comp_21=`}

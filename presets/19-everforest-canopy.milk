@@ -1,0 +1,70 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: sun shafts through a breathing moss canopy.
+
+[preset00]
+preset_name=19-everforest-canopy
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.961
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.70
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.6
+fWarpScale=1.25
+fZoomExponent=1.0
+zoom=1.010
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.045
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=192
+wavecode_0_bAdditive=1
+wavecode_0_r=0.63
+wavecode_0_g=0.79
+wavecode_0_b=0.36
+shapecode_0_enabled=1
+shapecode_0_sides=24
+shapecode_0_additive=1
+shapecode_0_rad=0.10
+shapecode_0_r=0.79
+shapecode_0_g=0.64
+shapecode_0_b=0.29
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.13 + 0.22*min(bass_att,2);
+wave_0_per_point1=t = sample*6.283185; x = 0.48 + (0.24+0.04*value1)*cos(t); y = 0.65 + (0.08+0.05*value2)*sin(t+time*0.3);
+shape_0_per_frame1=x = 0.36; y = 0.72; rad = 0.08 + 0.033*min(bass_att,2); a = 0.19;
+per_frame_1=zoom = 1.010 + 0.016*min(bass_att,2);
+per_frame_2=rot = 0.003*sin(time*0.44);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - float2(0.36,0.28);
+warp_4=`  ret = GetMain(uv-p*(0.012+0.015*saturate(bass_att))+float2(sin(13.0*p.y+time),cos(11.0*p.x-time))*0.003);
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv-float2(0.36,0.28))*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float r = length(p);
+comp_5=`  float t = time*0.58;
+comp_6=`  float kick = saturate(bass_att*0.66);
+comp_7=`  float a = atan2(p.y,p.x+0.00001);
+comp_8=`  float rays = pow(0.5+0.5*cos(19.0*a+1.7*sin(5.0*a+t)),5.0)*exp(-1.45*r);
+comp_9=`  float foliage = sin(27.0*p.x+4.0*cos(18.0*p.y+t))*cos(23.0*p.y-3.3*sin(17.0*p.x-t));
+comp_10=`  float fronds = smoothstep(-0.38,0.73,foliage+0.28*cos(9.0*a+24.0*r));
+comp_11=`  float3 col = lerp(float3(0.03,0.10,0.062),float3(0.41,0.57,0.26),fronds)*(0.55+0.45*exp(-r));
+comp_12=`  col += float3(1.0,0.75,0.36)*(rays*(0.43+0.55*kick)+exp(-13.5*r)*0.86);
+comp_13=`  ret = col + GetMain(uv)*0.16;
+comp_14=`}

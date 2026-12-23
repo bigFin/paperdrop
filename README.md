@@ -39,7 +39,7 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   be resolved or goes away, the visualizer continues without audio, never with
   a fallback microphone. To record the default source, explicitly opt in with
   `--audio --audio-source mic`.
-- The 18 bundled starters are original GPL-3.0-only presets. Paperdrop looks
+- The 24 bundled starters are original GPL-3.0-only presets. Paperdrop looks
   in `PAPERDROP_PRESETS_DIR` if set, otherwise in `../share/paperdrop/presets`
   relative to the executable, then in `./presets`. `--list-bundled-presets`
   must be used alone. It prints the selectable `.milk` basenames in sorted
@@ -83,6 +83,31 @@ are no separators between frames. Logs go to stderr. `--frames N` stops after
 exactly N frames; without it, close the read end or send SIGINT or SIGTERM to
 stop. If stopped during a write, discard any incomplete final frame.
 
+## Offline WAV-synced frames
+
+`--render-frames WxH` renders as fast as the machine allows, without a
+Wayland connection or PipeWire capture. Set `--fps` from 1 to 240 (default
+60). Use `--audio-wav PATH` for mono or stereo PCM16 or IEEE float32 WAV
+audio. Without a WAV, set `--duration SECONDS`; the renderer is silent
+unless you add `--test-beat`. With a WAV, `--duration` overrides its length:
+shorter renders stop early and longer renders pad with silence. A partial
+final video frame is rounded up to a whole frame.
+
+Stdout starts with `paperdrop-render/1 <width> <height> <fps> <total_frames> rgba8\n`
+followed by top-to-bottom RGBA8 frames with no separators. Use `--raw-rgba`
+to omit the header when piping to an encoder. Logs go to stderr. Closing
+the pipe exits cleanly. The compositor uses `frame / fps` for its time and
+the WAV peak for each frame; libprojectM still owns timing inside its
+individual presets.
+
+~~~sh
+paperdrop --render-frames 320x180 --fps 30 --audio-wav kick.wav --raw-rgba \
+  --bundled-preset 19-everforest-canopy.milk --deck-b-bundled 23-golden-spiral.milk \
+  --blend-mode beat-crossfade |
+  ffmpeg -f rawvideo -pixel_format rgba -video_size 320x180 -framerate 30 -i - \
+    -i kick.wav -c:v libx264 -pix_fmt yuv420p -c:a aac kick.mp4
+~~~
+
 ## Managed Wayland control
 
 Pass an inherited writable descriptor >=3 via `--status-fd FD`. The engine emits
@@ -104,6 +129,8 @@ blocked for two seconds during that drain, Paperdrop exits anyway.
 | `FX 1 bloom=0.7 mirror=quad` | Update only the named controls. The keys are `blend`, `weight`, `kaleido`, `mirror`, `bloom`, `vignette`, `chromatic`, `hue`, `sat`, `bright`, and `beat`. Values use the same ranges and modes as the corresponding flags. An invalid update changes nothing. |
 | `NEXT 2` / `PREV 3` | Soft-switch Deck A around the active playlist. A single selected preset or startup mashup returns `NoPlaylist`. |
 | `MASHUP 4 99` | Soft-switch Deck A to a four-way splice from the pinned bundled catalog or the active `--mashup-dir`, seeded with an unsigned 64-bit decimal. This keeps the playlist position if one is active. |
+| `PRESET 10 23-golden-spiral.milk` | Soft-switch Deck A to a basename from the pinned bundled catalog. If that catalog is the active playlist, the new preset becomes the playlist position. |
+| `DECK_B 11 19-everforest-canopy.milk` / `DECK_B 13 off` | Load or replace a bundled preset on Deck B, or stop compositing Deck B. This keeps the current `FX` settings, including blend mode and weight. |
 
 Commands keep the Wayland surfaces, projectM decks, and audio capture running.
 If the selected output is absent, a preset command records the selection for
@@ -115,7 +142,7 @@ when the output returns; shader compilation still requires a renderable output.
 nix develop -c zig build test
 nix build .
 nix flake check
-# Requires sway, swaymsg, grim, wtype, ImageMagick, strace and dbus-run-session on PATH.
+# Requires sway, swaymsg, grim, wtype, ImageMagick, strace, ffmpeg, ffprobe and dbus-run-session on PATH.
 dbus-run-session -- python3 tests/verify.py ./result/bin/paperdrop /tmp/opencode/paperdrop-evidence
 ~~~
 

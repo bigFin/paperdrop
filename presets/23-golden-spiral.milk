@@ -1,0 +1,73 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: a logarithmic gilded vortex and golden-angle dust.
+
+[preset00]
+preset_name=23-golden-spiral
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.967
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.65
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.85
+fWarpScale=1.4
+fZoomExponent=1.0
+zoom=1.014
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.066
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.98
+wavecode_0_g=0.62
+wavecode_0_b=0.23
+shapecode_0_enabled=1
+shapecode_0_sides=32
+shapecode_0_additive=1
+shapecode_0_rad=0.075
+shapecode_0_r=1.0
+shapecode_0_g=0.81
+shapecode_0_b=0.30
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.15 + 0.21*min(treb_att,2);
+wave_0_per_point1=t = sample*10.1664+time*0.4; x = 0.5 + (0.07+0.22*sample+0.04*value1)*cos(t); y = 0.5 + (0.07+0.22*sample+0.04*value2)*sin(t);
+shape_0_per_frame1=rad = 0.055 + 0.039*min(bass_att,2); a = 0.25;
+per_frame_1=zoom = 1.014 + 0.020*min(bass_att,2);
+per_frame_2=rot = 0.009 + 0.006*sin(time*0.66);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv-0.5;
+warp_4=`  ret = GetMain(uv-p*0.018+float2(p.y,-p.x)*(0.023+0.012*saturate(bass_att)));
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv-0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float r = length(p);
+comp_5=`  float a = atan2(p.y,p.x+0.00001);
+comp_6=`  float t = time*0.69;
+comp_7=`  float hit = saturate(bass_att*0.53+treb_att*0.23);
+comp_8=`  float ring = log(0.028+r)*3.264252;
+comp_9=`  float ribbon = pow(0.5+0.5*cos(2.0*(a-ring+t)),5.0)*exp(-1.62*r);
+comp_10=`  float fine = pow(0.5+0.5*cos(4.0*(a-ring+t)+1.5*sin(13.0*r)),11.0);
+comp_11=`  float lane = floor(59.0*(a/6.283185+0.5));
+comp_12=`  float phase = frac(lane*0.381966011);
+comp_13=`  float trail = pow(0.5+0.5*cos(72.0*r-t*6.7+phase*6.283185),11.0)*pow(0.5+0.5*cos(59.0*a),9.0);
+comp_14=`  float3 col = float3(0.064,0.021,0.026)+float3(0.94,0.36,0.06)*ribbon*(0.77+0.39*hit);
+comp_15=`  col += float3(1.0,0.76,0.26)*(0.27*fine*exp(-2.0*r)+trail*(0.2+0.68*ribbon)+0.8*exp(-15.0*r));
+comp_16=`  ret = col + GetMain(uv)*0.19;
+comp_17=`}

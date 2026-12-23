@@ -4,10 +4,12 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import select
 import signal
+import socket
 import statistics
 import struct
 import subprocess as sp
@@ -15,12 +17,13 @@ import sys
 import tempfile
 import termios
 import time
+import wave
 from helper_lifecycle import check_helpers, children, state, wait_for
 
 binary, evidence = map(lambda x: Path(x).resolve(), sys.argv[1:3])
 evidence.mkdir(parents=True, exist_ok=False)
 presets = sorted(Path("presets").glob("*.milk"))
-assert len(presets) == 18, presets
+assert len(presets) == 24, presets
 width, height = 640, 360
 blend_modes = ("mix", "add", "screen", "multiply", "difference", "luma-key", "wipe",
                "radial-split", "beat-crossfade", "spiral-wipe")
@@ -147,6 +150,107 @@ def assert_no_runtime_activity(path, *, no_egl=False):
 
 def offscreen_env():
     return {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY")}
+
+
+def check_offline_render(root):
+    kick = root / "2s-kick.wav"
+    rate = 48000
+    with wave.open(str(kick), "wb") as wav:
+        wav.setparams((2, 2, rate, 0, "NONE", "not compressed"))
+        pcm = bytearray()
+        for i in range(2 * rate):
+            t = (i % (rate // 2)) / rate
+            level = int(28000 * math.exp(-19*t) * math.sin(2*math.pi*(49*t + 2.1*(1-math.exp(-38*t)))))
+            pcm += struct.pack("<hh", level, level // 2)
+        wav.writeframes(pcm)
+    args = [binary, "--render-frames", "320x180", "--fps", "30", "--audio-wav", kick,
+            "--bundled-preset", "19-everforest-canopy.milk", "--deck-b-bundled", "23-golden-spiral.milk",
+            "--blend-mode", "beat-crossfade"]
+
+    def logs(name, log):
+        (evidence / f"{name}.log").write_bytes(log)
+        assert b"preset_switch_failed" not in log, log
+        for deck, preset in (("A", "19-everforest-canopy"), ("B", "23-golden-spiral")):
+            assert log.count(f"info: deck {deck}: {preset}.milk\n".encode()) == 1, log
+
+    trace = evidence / "offline.trace"
+    rendered = call(["strace", "-f", "-e", "trace=execve,execveat,connect", "-o", trace, *args],
+                    timeout=90, cwd=root, capture_output=True)
+    logs("offline-framed", rendered.stderr)
+    header, frames = rendered.stdout.split(b"\n", 1)
+    stride = 320 * 180 * 4
+    assert header == b"paperdrop-render/1 320 180 30 60 rgba8" and len(frames) == 60 * stride
+    assert len({hashlib.sha256(frames[i:i+stride]).digest() for i in range(0, len(frames), stride)}) == 60
+    assert_no_runtime_activity(trace)
+
+    mp4 = evidence / "offline-kick.mp4"
+    with (evidence / "offline-raw.log").open("wb") as log:
+        with process([*args, "--raw-rgba"], cwd=root, stdout=sp.PIPE, stderr=log) as app:
+            call(["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo", "-pixel_format", "rgba",
+                  "-video_size", "320x180", "-framerate", "30", "-i", "pipe:0", "-i", kick,
+                  "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", mp4], stdin=app.stdout, timeout=90)
+            app.stdout.close()
+            assert app.wait(timeout=8) == 0
+    logs("offline-raw", (evidence / "offline-raw.log").read_bytes())
+    probe = json.loads(call(["ffprobe", "-v", "error", "-count_frames", "-show_format", "-show_streams",
+                             "-of", "json", mp4], capture_output=True).stdout)
+    vid, snd = probe["streams"]
+    assert (vid["codec_name"], snd["codec_name"]) == ("h264", "aac"), probe
+    assert (vid["width"], vid["height"], vid["avg_frame_rate"], vid["nb_read_frames"]) == (320, 180, "30/1", "60"), probe
+    assert all(float(s["duration"]) == 2 for s in (vid, snd, probe["format"])), probe
+    call(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", mp4, "-f", "null", "-"])
+    (evidence / "offline-ffprobe.json").write_text(json.dumps(probe, indent=2) + "\n")
+    print(f"offline: {len(frames)} framed RGBA bytes, 60 distinct frames; raw pipe produced a decodable 2.0s H.264/AAC MP4", flush=True)
+
+    # An anti-phase single-sample hit near the end of frame 1 is outside the
+    # first projectM block and would vanish if stereo were averaged to mono.
+    impulse = root / "impulse.wav"
+    with wave.open(str(impulse), "wb") as wav:
+        wav.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+        samples = bytearray(8821 * 4)
+        struct.pack_into("<hh", samples, 8460 * 4, -32768, 32767)
+        wav.writeframes(samples)
+    red = shader_preset(root, "offline-red", "float3(0.8,0.1,0.2)")
+    blue = shader_preset(root, "offline-blue", "float3(0.1,0.2,0.8)")
+    small = [binary, "--render-frames", "16x12", "--fps", "10", "--audio-wav", impulse,
+             "--preset", red, "--deck-b", blue, "--blend-mode", "beat-crossfade", "--blend-weight", "0"]
+    expected_a = (204, 26, 51)
+    expected_b = (26, 51, 204)
+    swing = 0.5 - 0.5 * math.cos(math.tau * 1.7 / 10)
+    expected_hit = tuple(round(a + swing*(b-a)) for a, b in zip(expected_a, expected_b, strict=True))
+    result = call(small, capture_output=True)
+    assert b"preset_switch_failed" not in result.stderr
+    header, pixels = result.stdout.split(b"\n", 1)
+    assert header == b"paperdrop-render/1 16 12 10 3 rgba8" and len(pixels) == 16*12*4*3
+    for i, want in enumerate((expected_a, expected_hit, expected_a)):
+        start = i * 16*12*4
+        assert all(abs(a-b) <= 1 for a, b in zip(pixels[start:start+4], (*want, 255), strict=True)), (i, pixels[start:start+4], want)
+    extended = call([*small, "--duration", "0.4", "--raw-rgba"], capture_output=True).stdout
+    assert len(extended) == 16*12*4*4 and extended.startswith(pixels) and extended[-4:] == pixels[-4:]
+    cut = call([*small, "--duration", "0.07", "--raw-rgba"], capture_output=True).stdout
+    assert cut == pixels[:16*12*4]
+
+    orientation = shader_preset(root, "offline-y", "float3(uv.y,0.2,0.3)")
+    gradient = call([binary, "--render-frames", "16x12", "--duration", "0.01", "--preset", orientation,
+                     "--raw-rgba"], capture_output=True).stdout
+    png = root / "offline-y.png"
+    call([binary, "--export-still-png", png, "--width", "16", "--height", "12", "--frames", "1", "--preset", orientation])
+    assert gradient == call(["magick", png, "-depth", "8", "rgba:-"], capture_output=True).stdout
+    assert abs(gradient[0] - gradient[-4]) > 100
+
+    for broken in (root / "fifo.wav", root / "truncated.wav"):
+        error = "WavNotRegularFile" if broken.name == "fifo.wav" else "TruncatedWav"
+        if broken.name == "fifo.wav":
+            os.mkfifo(broken)
+        else:
+            broken.write_bytes(b"RIFF\x01\x00\x00\x00WAVE")
+        failed = call([binary, "--render-frames", "16x12", "--audio-wav", broken], check=False, capture_output=True, timeout=5)
+        assert failed.returncode == 1 and not failed.stdout and error.encode() in failed.stderr, failed
+    with process(args, cwd=root, stdout=sp.PIPE, stderr=sp.PIPE) as app:
+        assert app.stdout.read(1) == b"p"
+        app.stdout.close()
+        assert app.wait(timeout=5) == 0, app.stderr.read()
+    print("offline: one-sample peak held at frame 1, exact duration overrides and top-down RGBA; rejected FIFO/truncation and exited 0 on a closed pipe", flush=True)
 
 
 def check_external_fifo(root):
@@ -308,8 +412,7 @@ while True:
         helper = capture / name
         helper.write_text(f"#!{sys.executable}\n{body}\n")
         helper.chmod(0o755)
-    live_options = ("--live-control", "--audio", "--output", "HEADLESS-1",
-                    "--deck-b-bundled", "07-kaleido-lotus.milk", "--blend-weight", "0")
+    live_options = ("--live-control", "--audio", "--output", "HEADLESS-1", "--blend-weight", "0")
     with client("managed-control", *live_options, control=True, env=dict(os.environ, PATH=str(capture))) as (app, expect):
         expect(b"READY")
         pid = app.pid
@@ -370,11 +473,29 @@ while True:
         output("HEADLESS-1", "disable")
         expect(b"WAITING_FOR_OUTPUT")
         send(b"PREV 9", b"OK 9")
-        send(b"FX 10 hue=0", b"OK 10")
+        send(b"FX 90 hue=0", b"OK 90")
         output("HEADLESS-1", "enable")
         expect(b"READY")
-        sample("returned-output")
-        app.stdin.write(b"FX 11 bright=0")  # EOF discards an unterminated command.
+        returned = sample("returned-output")
+        send(b"PRESET 10 23-golden-spiral.milk", b"OK 10")
+        golden = sample("golden-spiral", returned)
+        send(b"DECK_B 11 19-everforest-canopy.milk", b"OK 11")
+        send(b"FX 12 blend=beat-crossfade weight=0.5", b"OK 12")
+        dual = sample("canopy-crossfade", golden)
+        send(b"DECK_B 13 off", b"OK 13")
+        single = sample("deck-b-off", dual)
+        send(b"PRESET 14 ../escape.milk", b"ERR 14 InvalidBundledBasename")
+        send(b"DECK_B 15 19-everforest-canopy.milk", b"OK 15")
+        send(b"DECK_B 16 24-midnight-rain.milk", b"OK 16")
+        replaced = sample("deck-b-replaced", single)
+        send(b"DECK_B 17 missing.milk", b"ERR 17 BundledPresetNotFound")
+        output("HEADLESS-1", "disable")
+        expect(b"WAITING_FOR_OUTPUT")
+        send(b"DECK_B 18 22-liquid-mercury.milk", b"OK 18")
+        output("HEADLESS-1", "enable")
+        expect(b"READY")
+        sample("returned-with-deferred-deck-b", replaced)
+        app.stdin.write(b"FX 19 bright=0")  # EOF discards an unterminated command.
         app.stdin.close()
         assert app.wait(timeout=8) == 0
         assert state(capture_pid) is None
@@ -383,7 +504,11 @@ while True:
     assert "preset_switch_failed" not in log and "OpenGL frame failed" not in log, log
     assert log.count("PipeWire desktop capture: managed.fixture") == 1 and "capture stopped" not in log
     selected = [line.removeprefix("info: deck A: ") for line in log.splitlines() if line.startswith("info: deck A: ")]
-    assert selected == [presets[0].name, "mashup", presets[1].name, presets[0].name], log
+    assert selected == [presets[0].name, "mashup", presets[1].name, presets[0].name,
+                        "23-golden-spiral.milk", "23-golden-spiral.milk"], log
+    assert [line for line in log.splitlines() if line.startswith("info: deck B: ")] == [
+        "info: deck B: 19-everforest-canopy.milk", "info: deck B: 19-everforest-canopy.milk",
+        "info: deck B: 24-midnight-rain.milk", "info: deck B: 22-liquid-mercury.milk"], log
     assert len({frame["sha256"] for frame in frames}) == len(frames)
     result = {"pid": pid, "capture_pid": int(capture_pid), "replies": replies, "frames": frames, "exit": 0, "deck_a": selected}
     (evidence / "managed-control.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -402,14 +527,22 @@ while True:
         catalog.rename(original)
         catalog.mkdir()
         (catalog / presets[0].name).write_text("not a preset")
-        app.stdin.write(b"NEXT 1\nMASHUP 2 99\n")
+        app.stdin.write(f"NEXT 1\nMASHUP 2 99\nPRESET 20 {presets[0].name}\nDECK_B 21 {presets[0].name}\n".encode())
         expect(b"ERR 1 NoPlaylist")
         expect(b"OK 2")
+        expect(b"OK 20")
+        expect(b"OK 21")
         (original / presets[0].name).unlink()
         (original / presets[0].name).symlink_to(presets[0].resolve())
-        app.stdin.write(b"MASHUP 3 99\nFX 4\n")
+        app.stdin.write(f"MASHUP 3 99\nPRESET 22 {presets[0].name}\nDECK_B 23 {presets[0].name}\nFX 4\n".encode())
         expect(b"ERR 3 SymLinkLoop")
+        expect(b"ERR 22 SymLinkLoop")
+        expect(b"ERR 23 SymLinkLoop")
+        (original / presets[0].name).unlink()
+        os.mkfifo(original / presets[0].name)
+        app.stdin.write(f"DECK_B 24 {presets[0].name}\n".encode())
         expect(b"OK 4")
+        expect(b"ERR 24 NotRegularFile")
         app.stdin.close()
         assert app.wait(timeout=8) == 0
     assert "preset_switch_failed" not in (evidence / "managed-pinned.log").read_text()
@@ -476,6 +609,54 @@ def check_control_eof_drain():
                     elapsed = time.monotonic() - before
                     assert 1.8 <= elapsed < 4.5, elapsed
                     print(f"stdin HUP with permanently wedged status pipe: exit 0 in {elapsed:.3f}s", flush=True)
+        finally:
+            os.close(r)
+            if w is not None:
+                os.close(w)
+
+    # Keep the peer open after shutdown(SHUT_WR): only RDHUP is reported.
+    # Fill status ourselves and wait for the client's first 512-byte read,
+    # which leaves both userspace-buffered commands and unread socket data.
+    for resume in (True, False):
+        name = "resume-socket-status" if resume else "wedged-socket-status"
+        r, w = os.pipe()
+        try:
+            capacity = fcntl.fcntl(w, fcntl.F_SETPIPE_SZ, 4096)
+            peer, child = socket.socketpair()
+            with peer, child, (evidence / (name + ".log")).open("wb") as log, process(
+                [binary, "--live-control", "--output", "NO-SUCH-OUTPUT", "--status-fd", str(w)],
+                pass_fds=(w,), stderr=log, stdin=child, bufsize=0,
+            ) as app:
+                assert select.select([r], [], [], 8)[0] and os.read(r, 512) == b"WAITING_FOR_OUTPUT\n"
+                filler = b"x" * capacity
+                assert os.write(w, filler) == capacity
+                os.close(w)
+                w = None
+                peer.sendall(burst)
+                # UNIX sockets may report FIONREAD per skb until it's consumed;
+                # a peek observes the byte offset even inside the sk_buff.
+                wait_for(lambda: child.recv(len(burst), socket.MSG_PEEK | socket.MSG_DONTWAIT) == burst[512:])
+                before = time.monotonic()
+                peer.shutdown(socket.SHUT_WR)
+                if resume:
+                    time.sleep(0.15)
+                    assert app.poll() is None
+                    replies = bytearray()
+                    end = time.monotonic() + 5
+                    while True:
+                        assert select.select([r], [], [], max(0, end - time.monotonic()))[0]
+                        chunk = os.read(r, 8192)
+                        if not chunk:
+                            break
+                        replies.extend(chunk)
+                    assert replies == filler + expected, (len(replies), len(filler + expected), replies[-80:])
+                    assert app.wait(timeout=5) == 0
+                    print(f"socket half-close with full status pipe: drained all {len(commands)} ordered replies; exit 0", flush=True)
+                else:
+                    assert app.wait(timeout=5) == 0
+                    elapsed = time.monotonic() - before
+                    assert 1.8 <= elapsed < 4.5, elapsed
+                    print(f"socket half-close with permanently wedged status pipe: exit 0 in {elapsed:.3f}s", flush=True)
         finally:
             os.close(r)
             if w is not None:
@@ -683,26 +864,120 @@ def check_runtime_faults(root):
     roll_catalog.mkdir()
     roll_source = roll_catalog / red.name
     roll_source.write_bytes(red.read_bytes())
-    for verb in ("NEXT", "PREV", "MASHUP"):
+    external_a = root / "startup-a.milk"
+    external_b = root / "startup-b.milk"
+    playlist = root / "startup-playlist"
+    playlist.mkdir()
+    playlist_initial = playlist / "01-initial.milk"
+    playlist_red = playlist / "02-committed.milk"
+    playlist_blue = playlist / "03-candidate.milk"
+    red_source = red.read_bytes()
+    blue_source = blue.read_bytes()
+    for path in (external_a, external_b, playlist_initial):
+        path.write_bytes(red_source)
+    # Distinguish the later selection from startup even though both are red.
+    playlist_source = red_source + b"\n// later playlist entry\n"
+    playlist_red.write_bytes(playlist_source)
+    playlist_blue.write_bytes(blue_source)
+
+    def check_resources(trace, live, created):
+        kinds = ("deck", "fbo", "texture")
+        active = {kind: set() for kind in kinds}
+        allocations = dict.fromkeys(kinds, 0)
+        for line in trace.splitlines():
+            if not line.startswith("fixture resource: "):
+                continue
+            kind, action, resource = line.removeprefix("fixture resource: ").split()
+            if action == "+":
+                assert resource not in active[kind] and int(resource, 0) != 0, trace
+                active[kind].add(resource)
+                allocations[kind] += 1
+            else:
+                assert action == "-" and resource in active[kind], trace
+                active[kind].remove(resource)
+        assert all(len(ids) == live for ids in active.values()), (live, active, trace)
+        assert all(n == created for n in allocations.values()), (created, allocations, trace)
+
+    for verb in ("NEXT", "PREV", "MASHUP", "PRESET", "DECK_B", "DECK_B_LAZY", "STARTUP_A", "PLAYLIST_A", "STARTUP_B"):
         name = "rollback-" + verb.lower()
-        initial = ("--mashup", ",".join([str(red)] * 4)) if verb == "MASHUP" else ()
-        committed = "mashup" if initial else red.name
-        command = (lambda seq: f"MASHUP {seq} 99\n".encode()) if initial else (lambda seq: f"{verb} {seq}\n".encode())
-        fixture_env = dict(env, PD_TEST_FAIL_SMOOTH_LOAD="4" if initial else "2",
-                           PAPERDROP_PRESETS_DIR=str(roll_catalog if initial else catalog))
+        deck = "B" if verb.startswith("DECK_B") or verb == "STARTUP_B" else "A"
+        committed = red.name
+        target = blue.name
+        original = None
+        initial = ()
+        prefix = None
+        command = lambda seq: f"{verb} {seq}\n".encode()
+        if verb == "NEXT":
+            original = red_source
+        elif verb == "MASHUP":
+            initial = ("--mashup", ",".join([str(red)] * 4))
+            prefix = command = lambda seq: f"MASHUP {seq} 99\n".encode()
+            committed = target = "mashup"
+        elif verb == "PRESET":
+            prefix = lambda seq: f"PRESET {seq} {red.name}\n".encode()
+            command = lambda seq: f"PRESET {seq} {blue.name}\n".encode()
+        elif verb == "STARTUP_A":
+            initial = ("--preset", external_a)
+            committed = str(external_a)
+            original = red_source
+            command = lambda seq: f"PRESET {seq} {blue.name}\n".encode()
+        elif verb == "PLAYLIST_A":
+            initial = ("--preset-dir", playlist)
+            committed, target = str(playlist_red), str(playlist_blue)
+            original = playlist_source
+            prefix = command = lambda seq: f"NEXT {seq}\n".encode()
+        elif verb == "STARTUP_B":
+            initial = ("--bundled-preset", blue.name, "--deck-b", external_b, "--blend-weight", "1")
+            committed = str(external_b)
+            original = red_source
+            command = lambda seq: f"DECK_B {seq} {blue.name}\n".encode()
+        elif deck == "B":
+            initial = ("--bundled-preset", red.name, "--blend-weight", "1")
+            command = lambda seq: f"DECK_B {seq} {blue.name}\n".encode()
+            if verb == "DECK_B":
+                prefix = lambda seq: f"DECK_B {seq} {red.name}\n".encode()
+        fixture_env = dict(env, PD_TEST_FAIL_SMOOTH_LOAD="4" if verb in ("MASHUP", "PRESET", "PLAYLIST_A") else "2",
+                           PAPERDROP_PRESETS_DIR=str(roll_catalog if verb == "MASHUP" else catalog))
+        if verb == "DECK_B_LAZY":
+            # shader_preset inherits the base preset name for both swatches.
+            # Match blue's shader body so initial red A loads do not count.
+            fixture_env["PD_TEST_FAIL_LOAD_CONTAINS"] = "ret = float3(0.1,0.2,0.8);"
+            fixture_env["PD_TEST_DECK_RESOURCES"] = "1"
+        if original is not None:
+            fixture_env["PD_TEST_PRESET_BYTES"] = "1"
         with client(name, "--live-control", *initial, env=fixture_env, control=True) as (app, expect):
             expect(b"READY")
-            if initial:
-                app.stdin.write(command(0))
+            if prefix:
+                app.stdin.write(prefix(0))
                 expect(b"OK 0")
+            if verb == "MASHUP":
                 # The last committed red mashup is now owned by the live
                 # controller, and no longer matches the catalog on disk.
                 roll_source.write_bytes(blue.read_bytes())
+            if verb in ("PRESET", "DECK_B"):
+                red.write_bytes(blue.read_bytes())  # Rollback must use the committed snapshot.
+            if verb == "NEXT":
+                red.unlink()
+            if verb == "STARTUP_A":
+                external_a.write_bytes(blue_source)
+            if verb == "PLAYLIST_A":
+                playlist_red.unlink()
+            if verb == "STARTUP_B":
+                external_b.unlink()
             app.stdin.write(command(1))
             expect(b"ERR 1 PresetSwitchFailed")
             trace = (evidence / (name + ".log")).read_text()
             _, after = trace.split("injected second-output load failure\n")
-            assert after == f"info: deck A: {committed}\n", trace  # Reloaded before replying.
+            info = [line for line in after.splitlines() if line.startswith("info: ")]
+            assert info == ([] if verb == "DECK_B_LAZY" else [f"info: deck {deck}: {committed}"]), trace
+            if original is not None:
+                h = 14695981039346656037
+                for byte in original:
+                    h = ((h ^ byte) * 1099511628211) & ((1 << 64) - 1)
+                signature = f"fixture source: {len(original)} {h:016x}"
+                assert trace.splitlines().count(signature) == 3 and after.startswith(signature + "\n"), trace
+            if verb == "DECK_B_LAZY":
+                check_resources(trace, live=2, created=4)
             for output_name in ("HEADLESS-1", "HEADLESS-2"):
                 image = evidence / f"{name}-{output_name}.png"
                 call(["grim", "-o", output_name, image])
@@ -714,10 +989,30 @@ def check_runtime_faults(root):
             expect(b"OK 2")  # The failed switch did not advance the cursor.
             app.stdin.close()
             assert app.wait(timeout=8) == 0
-        target = "mashup" if initial else blue.name
+        if verb in ("NEXT", "PRESET", "DECK_B"):
+            red.write_bytes(red_source)
         trace = (evidence / (name + ".log")).read_text()
-        assert trace.endswith(f"info: deck A: {target}\n" * 2), trace
+        selections = [line for line in trace.splitlines() if line.startswith("info: ")]
+        assert selections[-2:] == [f"info: deck {deck}: {target}"] * 2, trace
+        if verb == "DECK_B_LAZY":
+            check_resources(trace, live=0, created=6)
         print(f"{verb}: second output failed; both outputs kept the committed image; retry succeeded", flush=True)
+
+    with client("deck-b-resources", "--live-control", "--bundled-preset", red.name, control=True,
+                env=dict(env, PAPERDROP_PRESETS_DIR=str(catalog), PD_TEST_DECK_RESOURCES="1")) as (app, expect):
+        expect(b"READY")
+        log = evidence / "deck-b-resources.log"
+        check_resources(log.read_text(), live=2, created=2)
+        for cycle in range(3):
+            seq = cycle * 3
+            for step, target in enumerate((red.name, blue.name, "off")):
+                app.stdin.write(f"DECK_B {seq + step} {target}\n".encode())
+                expect(f"OK {seq + step}".encode())
+                check_resources(log.read_text(), live=2 if target == "off" else 4, created=4 + 2*cycle)
+        app.stdin.close()
+        assert app.wait(timeout=8) == 0
+    check_resources(log.read_text(), live=0, created=8)
+    print("Deck B lifetime: 3 two-output on/replace/off cycles, matching projectM/FBO/texture destruction before each off reply", flush=True)
 
 
 def check_bundled_catalog(root):
@@ -905,6 +1200,7 @@ with tempfile.TemporaryDirectory(prefix="pd-", dir=os.getenv("PAPERDROP_TEST_TMP
     linked_dir = check_bundled_catalog(root)
     check_external_fifo(root)
     check_mashup_export(root)
+    check_offline_render(root)
     config = root / "sway.conf"
     config.write_text(f"xwayland disable\noutput * mode {width}x{height}\n")
     with (evidence / "sway.log").open("wb") as log:

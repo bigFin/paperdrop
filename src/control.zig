@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const std = @import("std");
 const effects = @import("effects.zig");
+const cli = @import("cli.zig");
 
 pub const max_line = 4096;
 pub const read_size = 512;
@@ -46,7 +47,7 @@ pub const Fx = struct {
     beat: f32,
 };
 
-pub const Command = union(enum) { fx: Fx, next, prev, mashup: u64 };
+pub const Command = union(enum) { fx: Fx, next, prev, mashup: u64, preset: []const u8, deck_b: ?[]const u8 };
 const Key = enum { blend, weight, kaleido, mirror, bloom, vignette, chromatic, hue, sat, bright, beat };
 
 fn decimal(s: []const u8) bool {
@@ -113,12 +114,30 @@ pub fn parse(line: Line, current: Fx) !Command {
         if (words.next() != null) return error.ExtraArguments;
         return .{ .mashup = std.fmt.parseUnsigned(u64, seed, 10) catch return error.InvalidSeed };
     }
+    const deck_b = std.mem.eql(u8, verb, "DECK_B");
+    if (deck_b or std.mem.eql(u8, verb, "PRESET")) {
+        const name = words.next() orelse return error.InvalidBundledBasename;
+        if (words.next() != null) return error.ExtraArguments;
+        if (deck_b and std.mem.eql(u8, name, "off")) return .{ .deck_b = null };
+        if (!cli.validBundledBasename(name)) return error.InvalidBundledBasename;
+        return if (deck_b) .{ .deck_b = name } else .{ .preset = name };
+    }
     const cmd: Command = if (std.mem.eql(u8, verb, "NEXT")) .next else if (std.mem.eql(u8, verb, "PREV")) .prev else return error.UnknownCommand;
     if (words.next() != null) return error.ExtraArguments;
     return cmd;
 }
 
 const initial: Fx = .{ .settings = .{}, .beat = 1 };
+
+test "control parses bundled Deck A and B selections and rejects unsafe names" {
+    try std.testing.expectEqualStrings("23-golden-spiral.milk", (try parse(.{ .text = "PRESET 10 23-golden-spiral.milk" }, initial)).preset);
+    try std.testing.expectEqualStrings("19-everforest-canopy.milk", (try parse(.{ .text = "DECK_B 11 19-everforest-canopy.milk\r" }, initial)).deck_b.?);
+    try std.testing.expect((try parse(.{ .text = "DECK_B 13 off" }, initial)).deck_b == null);
+    for ([_][]const u8{ "PRESET 1 off", "PRESET 14 ../escape.milk", "DECK_B 1 a\\b.milk", "DECK_B 1 a\u{85}.milk", "DECK_B 1", "DECK_B 1 OFF" }) |text| {
+        try std.testing.expectError(error.InvalidBundledBasename, parse(.{ .text = text }, initial));
+    }
+    try std.testing.expectError(error.ExtraArguments, parse(.{ .text = "DECK_B 1 off a.milk" }, initial));
+}
 
 test "control accepts all FX keys atomically, keeps unset keys, and echoes decimal sequences" {
     const line: Line = .{ .text = "FX -004 blend=screen weight=0.6 kaleido=4 mirror=quad bloom=.7 vignette=0.5 chromatic=0.4 hue=-90 sat=2 bright=0 beat=1.4\r" };

@@ -20,6 +20,9 @@ pub const usage =
     \\paperdrop --export-mashup PATH (--mashup MOTION,OVERLAYS,WARP,COMP | --mashup-dir DIR [--mashup-seed U64] | --mashup-seed U64)
     \\paperdrop --preview-live [preset and compositor options] [--width PX] [--height PX] [--fps 1..60] [--frames N] [--test-beat]
     \\  Live preview writes top-down RGBA8 to stdout (default 384x216 at 24 fps); no audio capture.
+    \\paperdrop --render-frames WxH [preset and compositor options] [--fps 1..240]
+    \\  [--audio-wav PATH | --test-beat] [--duration SECONDS] [--raw-rgba]
+    \\  Offline rendering defaults to 60 fps and the WAV duration, if supplied.
     \\paperdrop --list-bundled-presets
     \\paperdrop --help | --version
     \\Bundled selectors take .milk basenames. A seed without DIR uses bundled presets.
@@ -52,6 +55,10 @@ pub const Options = struct {
     still: ?[]const u8 = null,
     export_mashup: ?[]const u8 = null,
     preview_live: bool = false,
+    render_frames: bool = false,
+    audio_wav: ?[]const u8 = null,
+    duration: ?f64 = null,
+    raw_rgba: bool = false,
     width: i32 = 1280,
     height: i32 = 720,
     frames: ?u32 = null,
@@ -70,12 +77,13 @@ pub const Options = struct {
         var fps: ?u32 = null;
         var width: ?i32 = null;
         var height: ?i32 = null;
+        var render_size: ?[2]i32 = null;
         var i: usize = 0;
         args_loop: while (i < args.len) : (i += 1) {
             const key = args[i];
             if (eq(u8, key, "--help")) return error.Help;
             if (eq(u8, key, "--version")) return error.Version;
-            inline for (.{ "audio", "test-beat", "screensaver", "dismiss-on-input", "preview-live", "live-control" }, .{ "audio", "test_beat", "screensaver", "dismiss", "preview_live", "live_control" }) |flag, field| {
+            inline for (.{ "audio", "test-beat", "screensaver", "dismiss-on-input", "preview-live", "live-control", "raw-rgba" }, .{ "audio", "test_beat", "screensaver", "dismiss", "preview_live", "live_control", "raw_rgba" }) |flag, field| {
                 if (eq(u8, key, "--" ++ flag)) {
                     @field(opts, field) = true;
                     continue :args_loop;
@@ -151,6 +159,17 @@ pub const Options = struct {
                 opts.still = value;
             } else if (eq(u8, key, "--export-mashup")) {
                 opts.export_mashup = value;
+            } else if (eq(u8, key, "--render-frames")) {
+                if (render_size != null) return error.InvalidRenderSize;
+                const split = std.mem.indexOfScalar(u8, value, 'x') orelse return error.InvalidRenderSize;
+                for (value, 0..) |ch, offset| if (offset != split and !std.ascii.isDigit(ch)) return error.InvalidRenderSize;
+                render_size = .{ try positive(i32, value[0..split], 8192), try positive(i32, value[split + 1 ..], 8192) };
+                opts.render_frames = true;
+            } else if (eq(u8, key, "--audio-wav")) {
+                opts.audio_wav = value;
+            } else if (eq(u8, key, "--duration")) {
+                opts.duration = try bounded(f64, value, 0, 1e9);
+                if (opts.duration.? == 0) return error.OutOfRange;
             } else if (eq(u8, key, "--width")) {
                 width = try positive(i32, value, 8192);
             } else if (eq(u8, key, "--height")) {
@@ -165,6 +184,14 @@ pub const Options = struct {
         }
         if (opts.mashup_seed != null and opts.mashup_dir == null) selections += 1;
         if (selections > 1 or (opts.deck_b != null and opts.deck_b_bundled != null)) return error.ConflictingPresetOptions;
+        if (opts.render_frames) {
+            if (opts.audio or source_set or opts.status_fd != null or opts.live_control or opts.output != null or
+                opts.screensaver or opts.dismiss or opts.still != null or opts.export_mashup != null or opts.preview_live or
+                width != null or height != null or opts.frames != null or (opts.audio_wav != null and opts.test_beat)) return error.ConflictingRenderOptions;
+            if (opts.audio_wav == null and opts.duration == null) return error.RenderDurationRequired;
+            width = render_size.?[0];
+            height = render_size.?[1];
+        } else if (opts.audio_wav != null or opts.duration != null or opts.raw_rgba) return error.RenderModeRequired;
         if ((opts.audio and opts.test_beat) or (source_set and !opts.audio)) return error.ConflictingAudioOptions;
         if (opts.dismiss and !opts.screensaver) return error.DismissRequiresScreensaver;
         if (opts.live_control and opts.status_fd == null) return error.LiveControlRequiresStatusFd;
@@ -175,7 +202,7 @@ pub const Options = struct {
             if (opts.mashup == null and opts.mashup_dir == null and opts.mashup_seed == null) return error.MashupSourceRequired;
         }
         if (opts.preview_live and (wayland_options or opts.still != null or opts.audio)) return error.ConflictingPreviewOptions;
-        if ((width != null or height != null or opts.frames != null) and opts.still == null and !opts.preview_live) return error.ConflictingExportOptions;
+        if ((width != null or height != null or opts.frames != null) and opts.still == null and !opts.preview_live and !opts.render_frames) return error.ConflictingExportOptions;
         opts.fps = fps orelse if (opts.preview_live) 24 else 60;
         if (opts.preview_live and opts.fps > 60) return error.OutOfRange;
         opts.width = width orelse if (opts.preview_live) 384 else 1280;
@@ -355,4 +382,43 @@ test "CLI requires a mashup source for export and rejects mixed runtime modes in
     try std.testing.expectError(error.ConflictingExportOptions, Options.parse(&(preview ++ seed ++ export_mashup)));
     try std.testing.expectError(error.ConflictingListOptions, Options.parse(&(preview ++ [_][]const u8{"--list-bundled-presets"})));
     try std.testing.expectError(error.ConflictingListOptions, Options.parse(&([_][]const u8{"--list-bundled-presets"} ++ export_mashup ++ seed)));
+}
+
+test "CLI selects offline WAV defaults and validates render size, fps and duration" {
+    const wav = try Options.parse(&.{ "--audio-wav", "kick.wav", "--render-frames", "320x180" });
+    try std.testing.expect(wav.render_frames and wav.width == 320 and wav.height == 180 and wav.fps == 60);
+    try std.testing.expectEqualStrings("kick.wav", wav.audio_wav.?);
+    try std.testing.expect(wav.duration == null and !wav.raw_rgba);
+    const beat = try Options.parse(&.{ "--raw-rgba", "--test-beat", "--fps", "240", "--duration", "0.07", "--render-frames", "1x8192" });
+    try std.testing.expect(beat.test_beat and beat.raw_rgba and beat.duration.? == 0.07 and beat.fps == 240);
+    try std.testing.expectError(error.RenderDurationRequired, Options.parse(&.{ "--render-frames", "320x180" }));
+    for ([_][]const u8{ "320X180", "320x180x1", "+320x180", "3_20x180" }) |size| {
+        try std.testing.expectError(error.InvalidRenderSize, Options.parse(&.{ "--render-frames", size }));
+    }
+    try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--render-frames", "8193x1" }));
+    for ([_][]const u8{ "0", "-1", "nan", "inf" }) |seconds| {
+        try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--render-frames", "1x1", "--duration", seconds }));
+    }
+}
+
+test "CLI rejects offline renderer conflicts in both argument orders" {
+    const wav = [_][]const u8{ "--render-frames", "320x180", "--audio-wav", "kick.wav" };
+    inline for (.{
+        [_][]const u8{"--audio"},
+        [_][]const u8{"--test-beat"},
+        [_][]const u8{"--live-control"},
+        [_][]const u8{"--screensaver"},
+        [_][]const u8{"--preview-live"},
+        [_][]const u8{ "--status-fd", "3" },
+        [_][]const u8{ "--output", "DP-1" },
+        [_][]const u8{ "--export-still-png", "out.png" },
+        [_][]const u8{ "--export-mashup", "out.milk" },
+        [_][]const u8{ "--width", "320" },
+        [_][]const u8{ "--frames", "1" },
+    }) |other| {
+        try std.testing.expectError(error.ConflictingRenderOptions, Options.parse(&(wav ++ other)));
+        try std.testing.expectError(error.ConflictingRenderOptions, Options.parse(&(other ++ wav)));
+    }
+    try std.testing.expectError(error.ConflictingListOptions, Options.parse(&(wav ++ [_][]const u8{"--list-bundled-presets"})));
+    try std.testing.expectError(error.RenderModeRequired, Options.parse(&.{"--raw-rgba"}));
 }

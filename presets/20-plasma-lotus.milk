@@ -1,0 +1,71 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: electric petal filaments around a hot plasma core.
+
+[preset00]
+preset_name=20-plasma-lotus
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.950
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.52
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=1.05
+fWarpScale=1.42
+fZoomExponent=1.0
+zoom=1.022
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.056
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.87
+wavecode_0_g=0.32
+wavecode_0_b=0.98
+shapecode_0_enabled=1
+shapecode_0_sides=9
+shapecode_0_additive=1
+shapecode_0_rad=0.07
+shapecode_0_r=0.25
+shapecode_0_g=0.69
+shapecode_0_b=1.00
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.17 + 0.20*min(mid_att+0.3*treb_att,2);
+wave_0_per_point1=t = sample*6.283185; x = 0.5 + (0.14+0.035*cos(9*t)+0.07*value1)*cos(t); y = 0.5 + (0.14+0.035*cos(9*t)+0.07*value2)*sin(t);
+shape_0_per_frame1=rad = 0.05 + 0.044*min(mid_att,2); ang = time*0.27; a = 0.23;
+per_frame_1=zoom = 1.022 + 0.019*min(mid_att,2);
+per_frame_2=rot = 0.005*sin(time*0.85);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv-0.5;
+warp_4=`  ret = GetMain(uv-p*0.037+float2(p.y,-p.x)*(0.014+0.016*sin(time*1.2+13.0*length(p))));
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv-0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float hit = saturate(mid_att*0.78+treb_att*0.26);
+comp_5=`  float r = length(p)/(1.0+0.18*hit);
+comp_6=`  float t = time*1.12;
+comp_7=`  float a = atan2(p.y,p.x+0.00001)+0.13*sin(t*0.5);
+comp_8=`  float petals = 0.5+0.5*cos(9.0*a+4.2*r);
+comp_9=`  float rim = exp(-33.0*abs(r-(0.15+0.34*petals)));
+comp_10=`  float filaments = pow(0.5+0.5*cos(17.0*a-32.0*r+t*1.7+3.2*sin(9.0*a)),6.0)*exp(-4.8*r);
+comp_11=`  float inner = exp(-17.0*abs(r-(0.08+0.095*(1.0-petals))));
+comp_12=`  float3 col = float3(0.022,0.014,0.065)+float3(0.96,0.12,0.52)*(rim+0.62*filaments)*(0.85+0.48*hit);
+comp_13=`  col += float3(0.15,0.67,0.99)*(inner*0.53+exp(-17.0*r)+0.24*exp(-2.8*r));
+comp_14=`  ret = col + GetMain(uv)*0.17;
+comp_15=`}

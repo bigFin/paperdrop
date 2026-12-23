@@ -5,6 +5,7 @@ const pm = @import("projectm.zig");
 const gl = @import("compositor.zig");
 const live = @import("live.zig");
 const dna = @import("mashup.zig");
+const Wav = @import("wav.zig").Wav;
 const Audio = @import("audio.zig").Input;
 const posix = std.posix;
 const alloc = std.heap.c_allocator;
@@ -51,7 +52,7 @@ pub fn main() !u8 {
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, posix.SIG.TERM);
     posix.sigaddset(&mask, posix.SIG.INT);
-    if (opts.preview_live) posix.sigaddset(&mask, posix.SIG.PIPE);
+    if (opts.preview_live or opts.render_frames) posix.sigaddset(&mask, posix.SIG.PIPE);
     posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
     const signal = try posix.signalfd(-1, &mask, std.os.linux.SFD.CLOEXEC);
     defer posix.close(signal);
@@ -112,6 +113,7 @@ fn run(opts: cli.Options, status: *live.Status) !void {
     const library = try pm.Library.load(arena.allocator(), opts);
     defer library.deinit();
     var input: Audio = .{ .beat = opts.test_beat };
+    if (opts.render_frames) return renderFrames(opts, library, &input, status.signal);
     if (opts.preview_live) return preview(opts, library, &input, status.signal);
     defer input.deinit();
     if (opts.audio) {
@@ -177,6 +179,12 @@ const Stream = struct {
     const fd = posix.STDOUT_FILENO;
     signal: i32,
 
+    fn makeNonblocking() !usize {
+        const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
+        _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
+        return flags;
+    }
+
     fn wait(self: Stream, events: i16, timeout_ms: i32) !bool {
         var fds = [_]posix.pollfd{
             .{ .fd = self.signal, .events = posix.POLL.IN, .revents = 0 },
@@ -207,8 +215,7 @@ const Stream = struct {
 fn preview(opts: cli.Options, library: pm.Library, input: *Audio, signal: i32) !void {
     const stream: Stream = .{ .signal = signal };
     // A reader that stops consuming must not block signal-driven shutdown.
-    const flags = try posix.fcntl(Stream.fd, posix.F.GETFL, 0);
-    _ = try posix.fcntl(Stream.fd, posix.F.SETFL, flags | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
+    const flags = try Stream.makeNonblocking();
     defer _ = posix.fcntl(Stream.fd, posix.F.SETFL, flags) catch {};
     if (!try stream.wait(0, 0)) return;
 
@@ -247,6 +254,71 @@ fn preview(opts: cli.Options, library: pm.Library, input: *Audio, signal: i32) !
     }
 }
 
+fn durationFrames(seconds: f64, fps: u32) u64 {
+    const rate: f64 = @floatFromInt(fps);
+    const exact = seconds * rate;
+    const nearest = @round(exact);
+    // Avoid an extra frame for e.g. 0.07 s at 100 fps due to float rounding.
+    return @intFromFloat(if (nearest > 0 and nearest / rate == seconds) nearest else @ceil(exact));
+}
+
+fn sampleBoundary(frame: u64, rate: u32, fps: u32) u64 {
+    return frame * rate / fps;
+}
+
+fn renderFrames(opts: cli.Options, library: pm.Library, input: *Audio, signal: i32) !void {
+    const stream: Stream = .{ .signal = signal };
+    const flags = try Stream.makeNonblocking();
+    defer _ = posix.fcntl(Stream.fd, posix.F.SETFL, flags) catch {};
+    if (!try stream.wait(0, 0)) return;
+
+    const wav = if (opts.audio_wav) |path| try Wav.open(path) else null;
+    defer if (wav) |file| file.close();
+    const frames = if (opts.duration) |seconds| durationFrames(seconds, opts.fps) else wav.?.videoFrameCount(opts.fps);
+    const rate = if (wav) |file| file.sampleRate() else 0;
+    const samples = try alloc.alloc([2]f32, (rate + opts.fps - 1) / opts.fps);
+    defer alloc.free(samples);
+
+    var renderer = try Headless.init(opts, library);
+    defer renderer.deinit();
+    const pixels = try alloc.alloc(u8, renderer.size.rgbaBytes());
+    defer alloc.free(pixels);
+    const row = try alloc.alloc(u8, @as(usize, @intCast(renderer.size.w)) * 4);
+    defer alloc.free(row);
+    if (!opts.raw_rgba) {
+        var header: [96]u8 = undefined;
+        if (!try stream.write(try std.fmt.bufPrint(&header, "paperdrop-render/1 {d} {d} {d} {d} rgba8\n", .{ opts.width, opts.height, opts.fps, frames }))) return;
+    }
+    for (0..frames) |frame| {
+        if (!try stream.wait(0, 0)) return;
+        // Divide before scaling to avoid overflow for very long renders.
+        const now = (frame / opts.fps) * std.time.ns_per_s + (frame % opts.fps) * std.time.ns_per_s / opts.fps;
+        const time: f32 = @floatCast(@as(f64, @floatFromInt(frame)) / @as(f64, @floatFromInt(opts.fps)));
+        const audio = if (wav) |file| blk: {
+            const start = sampleBoundary(frame, rate, opts.fps);
+            const end = sampleBoundary(frame + 1, rate, opts.fps);
+            const stereo = samples[0 .. end - start];
+            const peak = try file.readStereo(start, stereo);
+            const pcm: [*]const f32 = @ptrCast(stereo.ptr);
+            break :blk @import("audio.zig").Frame{ .pcm = pcm[0 .. stereo.len * 2], .energy = peak };
+        } else input.frame(opts.fps, now);
+        try renderer.scene.drawTimed(renderer.size, audio, now, time, null);
+        try gl.readRgba(renderer.size, pixels);
+        gl.flipRgba(renderer.size, pixels, row);
+        if (!try stream.write(pixels)) return;
+    }
+}
+
+test "offline timing has gapless fractional-rate PCM chunks and whole-frame duration rounding" {
+    for ([_]u64{ 0, 747, 1494, 2242 }, 0..) |want, frame| {
+        try std.testing.expectEqual(want, sampleBoundary(frame, 44100, 59));
+    }
+    try std.testing.expectEqual(44100, sampleBoundary(59, 44100, 59));
+    try std.testing.expectEqual(7, durationFrames(0.07, 100));
+    try std.testing.expectEqual(8, durationFrames(0.071, 100));
+    try std.testing.expectEqual(1, durationFrames(0.00001, 60));
+}
+
 test {
     _ = @import("mashup.zig");
     _ = @import("cli.zig");
@@ -254,4 +326,5 @@ test {
     _ = @import("effects.zig");
     _ = @import("live.zig");
     _ = @import("control.zig");
+    _ = @import("wav.zig");
 }

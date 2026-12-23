@@ -1,0 +1,77 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: a low flight through a neon wireframe gorge.
+
+[preset00]
+preset_name=21-synth-canyon
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.946
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.59
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=1.25
+fWarpScale=1.48
+fZoomExponent=1.0
+zoom=1.029
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.052
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=192
+wavecode_0_bAdditive=1
+wavecode_0_r=0.22
+wavecode_0_g=0.60
+wavecode_0_b=1.0
+shapecode_0_enabled=1
+shapecode_0_sides=48
+shapecode_0_additive=1
+shapecode_0_rad=0.10
+shapecode_0_r=1.0
+shapecode_0_g=0.24
+shapecode_0_b=0.34
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.16 + 0.19*min(bass_att,2);
+wave_0_per_point1=x = 0.1 + 0.8*sample + 0.024*value1; y = 0.61 + 0.044*value2 + 0.015*sin(sample*21+time);
+shape_0_per_frame1=x = 0.50; y = 0.60; rad = 0.07 + 0.023*min(bass_att,2); a = 0.20;
+per_frame_1=zoom = 1.029 + 0.023*min(bass_att,2);
+per_frame_2=rot = 0.003*sin(time*0.6);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv-float2(0.5,0.40);
+warp_4=`  ret = GetMain(uv-p*(0.034+0.025*saturate(bass_att)));
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv-float2(0.5,0.40))*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float kick = saturate(bass_att*0.74);
+comp_5=`  float t = time*1.23+0.40*kick;
+comp_6=`  p.x += 0.065*sin(time*0.84);
+comp_7=`  float floorDepth = max(0.026,p.y);
+comp_8=`  float wallDepth = max(0.026,abs(p.x)*0.89);
+comp_9=`  float y = max(floorDepth,wallDepth);
+comp_10=`  float z = 1.0/y;
+comp_11=`  float wall = step(floorDepth,wallDepth);
+comp_12=`  float crossSection = lerp(p.x*z,p.y*z+0.22*cos(z*2.9+t)+0.11*sin(z*7.1),wall);
+comp_13=`  float grid = max(exp(-24.0*abs(frac(4.2*crossSection)-0.5)),exp(-20.0*abs(frac(z*0.93+t)-0.5)));
+comp_14=`  float land = smoothstep(-0.52,-0.10,p.y+0.64*wallDepth+0.045*cos(4.7*z+t));
+comp_15=`  float sun = 1.0-smoothstep(0.14,0.15,length(p+float2(0.0,0.09)));
+comp_16=`  float stripes = smoothstep(0.15,0.34,frac(43.0*p.y));
+comp_17=`  float3 col = lerp(float3(0.070,0.023,0.13),float3(0.13,0.046,0.22),land);
+comp_18=`  col += float3(0.99,0.30,0.23)*sun*stripes*(1.0-land*0.86);
+comp_19=`  col += lerp(float3(0.09,0.56,0.99),float3(0.83,0.14,0.91),wall)*grid*land*exp(-0.15*z)*(0.92+0.56*kick);
+comp_20=`  ret = col + GetMain(uv)*0.14;
+comp_21=`}

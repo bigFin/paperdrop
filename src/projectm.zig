@@ -18,12 +18,18 @@ pub const Catalog = struct {
     }
 };
 
+pub const PresetSource = struct {
+    name: [:0]const u8,
+    data: [:0]const u8,
+};
+
 pub const Library = struct {
     paths: []const [:0]const u8 = &.{},
     paths_kind: PathKind = .external,
     splice: ?[:0]const u8 = null,
     deck_b: ?[:0]const u8 = null,
     deck_b_kind: PathKind = .external,
+    deck_b_snapshot: ?PresetSource = null,
     catalog: ?Catalog = null,
     playlist: bool = false,
 
@@ -32,7 +38,16 @@ pub const Library = struct {
         var lib: Library = .{};
         errdefer lib.deinit();
         const needs_bundled_a = opts.preset == null and opts.preset_dir == null and opts.mashup == null and opts.mashup_dir == null;
-        if (needs_bundled_a or opts.deck_b_bundled != null or (opts.live_control and opts.mashup_dir == null)) lib.catalog = try bundled(a);
+        if (needs_bundled_a or opts.deck_b_bundled != null or (opts.live_control and opts.mashup_dir == null)) {
+            lib.catalog = try bundled(a);
+        } else if (opts.live_control) {
+            // An explicitly external mashup can still run with no catalog,
+            // but its bundled-only commands will then return an error.
+            lib.catalog = findBundled(a) catch |err| switch (err) {
+                error.FileNotFound, error.NoMilkPresets => null,
+                else => return err,
+            };
+        }
         const bundled_names = if (lib.catalog) |catalog| catalog.names else &.{};
         if (needs_bundled_a) lib.paths_kind = .bundled;
         if (opts.deck_b) |path| lib.deck_b = try checkedPath(a, path);
@@ -40,6 +55,9 @@ pub const Library = struct {
             lib.deck_b = try selectBundled(bundled_names, name);
             lib.deck_b_kind = .bundled;
         }
+        if (opts.live_control) if (lib.deck_b) |path| {
+            lib.deck_b_snapshot = .{ .name = path, .data = try readPresetData(a, path, lib.bundledDir(lib.deck_b_kind)) };
+        };
         if (opts.preset != null or opts.bundled_preset != null) {
             const paths = try a.alloc([:0]const u8, 1);
             paths[0] = if (opts.preset) |path| try checkedPath(a, path) else try selectBundled(bundled_names, opts.bundled_preset.?);
@@ -65,6 +83,19 @@ pub const Library = struct {
 
     pub fn bundledDir(self: Library, kind: PathKind) ?std.fs.Dir {
         return if (kind == .bundled) self.catalog.?.dir else null;
+    }
+
+    // Snapshot once: every output, including a later hotplug, gets the same
+    // bytes. A rejected subsequent command can restore this committed data.
+    pub fn readBundled(self: Library, a: std.mem.Allocator, name: []const u8) !PresetSource {
+        if (!cli.validBundledBasename(name)) return error.InvalidBundledBasename;
+        const catalog = self.catalog orelse return error.NoMilkPresets;
+        const entry = try selectBundled(catalog.names, name);
+        return .{ .name = entry, .data = try readPresetData(a, entry, catalog.dir) };
+    }
+
+    pub fn readPlaylist(self: Library, a: std.mem.Allocator, index: usize) ![:0]const u8 {
+        return readPresetData(a, self.paths[index], self.bundledDir(self.paths_kind));
     }
 
     pub fn deinit(self: Library) void {
@@ -118,6 +149,15 @@ fn openBundled(dir: std.fs.Dir, name: []const u8) !std.fs.File {
     return file;
 }
 
+fn readPresetData(a: std.mem.Allocator, name: []const u8, dir: ?std.fs.Dir) ![:0]const u8 {
+    const file = if (dir) |bundled_dir| try openBundled(bundled_dir, name) else try openExternal(name);
+    defer file.close();
+    const data = try file.readToEndAllocOptions(a, dna.max_preset_bytes, null, .of(u8), 0);
+    errdefer a.free(data);
+    if (std.mem.indexOfScalar(u8, data, 0) != null) return error.InvalidPresetData;
+    return data;
+}
+
 fn checkExtension(path: []const u8) !void {
     if (!std.ascii.endsWithIgnoreCase(path, ".milk")) {
         std.log.err("not a .milk preset: '{s}'", .{path});
@@ -125,7 +165,7 @@ fn checkExtension(path: []const u8) !void {
     }
 }
 
-fn checkedPath(a: std.mem.Allocator, path: []const u8) ![:0]const u8 {
+fn openExternal(path: []const u8) !std.fs.File {
     try checkExtension(path);
     // Do not wait for a writer before we know this path is a regular file.
     const handle = posix.open(path, .{ .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| {
@@ -133,8 +173,14 @@ fn checkedPath(a: std.mem.Allocator, path: []const u8) ![:0]const u8 {
         return err;
     };
     const file: std.fs.File = .{ .handle = handle };
-    defer file.close();
+    errdefer file.close();
     if ((try file.stat()).kind != .file) return error.NotRegularFile;
+    return file;
+}
+
+fn checkedPath(a: std.mem.Allocator, path: []const u8) ![:0]const u8 {
+    const file = try openExternal(path);
+    defer file.close();
     return try a.dupeZ(u8, path);
 }
 
@@ -190,22 +236,23 @@ fn scan(a: std.mem.Allocator, dir: std.fs.Dir, external_path: ?[]const u8) ![]co
 }
 
 pub fn bundled(a: std.mem.Allocator) !Catalog {
+    return findBundled(a) catch |err| {
+        std.log.err("cannot open bundled preset catalog ({s}); use --preset, --preset-dir, or PAPERDROP_PRESETS_DIR", .{@errorName(err)});
+        return err;
+    };
+}
+
+fn findBundled(a: std.mem.Allocator) !Catalog {
     const override = std.process.getEnvVarOwned(a, "PAPERDROP_PRESETS_DIR") catch |err| switch (err) {
         error.EnvironmentVariableNotFound => null,
         else => return err,
     };
     const cwd = std.fs.cwd();
-    if (override) |path| return openCatalog(a, cwd, path) catch |err| {
-        std.log.err("PAPERDROP_PRESETS_DIR '{s}': {s}", .{ path, @errorName(err) });
-        return err;
-    };
+    if (override) |path| return openCatalog(a, cwd, path);
     const exe = try std.fs.selfExeDirPathAlloc(a);
     const installed = try std.fs.path.join(a, &.{ exe, "../share/paperdrop/presets" });
     return openCatalog(a, cwd, installed) catch |err| switch (err) {
-        error.FileNotFound, error.NoMilkPresets => openCatalog(a, cwd, "presets") catch |cwd_err| {
-            std.log.err("no bundled presets found; use --preset, --preset-dir, or PAPERDROP_PRESETS_DIR", .{});
-            return cwd_err;
-        },
+        error.FileNotFound, error.NoMilkPresets => openCatalog(a, cwd, "presets"),
         else => err,
     };
 }
@@ -259,11 +306,8 @@ pub const Deck = struct {
     }
 
     fn loadBundledPath(self: *Deck, dir: std.fs.Dir, path: [:0]const u8, smooth: bool) !void {
-        const file = try openBundled(dir, path);
-        defer file.close();
-        const data = try file.readToEndAllocOptions(alloc, dna.max_preset_bytes, null, .of(u8), 0);
+        const data = try readPresetData(alloc, path, dir);
         defer alloc.free(data);
-        if (std.mem.indexOfScalar(u8, data, 0) != null) return error.InvalidPresetData;
         try self.loadData(path, data, smooth);
     }
 

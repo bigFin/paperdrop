@@ -164,8 +164,8 @@ const Target = struct {
     }
 
     fn deinit(self: Target) void {
-        c.glDeleteFramebuffers(1, &self.fbo);
-        c.glDeleteTextures(1, &self.tex);
+        if (self.fbo != 0) c.glDeleteFramebuffers(1, &self.fbo);
+        if (self.tex != 0) c.glDeleteTextures(1, &self.tex);
     }
 
     fn capture(self: Target, deck: *pm.Deck, size: Size) !void {
@@ -247,7 +247,7 @@ const Pipeline = struct {
         c.glDeleteProgram(self.program);
     }
 
-    fn draw(self: Pipeline, size: Size, dual: bool, fx: effects.Settings, energy: f32, now: u64) void {
+    fn draw(self: Pipeline, size: Size, dual: bool, fx: effects.Settings, energy: f32, time: f32) void {
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
         state(size);
         c.glUseProgram(self.program);
@@ -273,7 +273,7 @@ const Pipeline = struct {
         c.glUniform1f(self.loc[10], fx.bloom);
         c.glUniform1i(self.loc[11], @intFromEnum(fx.mirror));
         c.glUniform1f(self.loc[12], energy);
-        c.glUniform1f(self.loc[13], @as(f32, @floatFromInt(now)) / std.time.ns_per_s);
+        c.glUniform1f(self.loc[13], time);
         c.glUniform2f(self.loc[14], 1 / w, 1 / h);
         c.glUniform1f(self.loc[15], fx.vignette);
         c.glUniform1f(self.loc[16], fx.chromatic);
@@ -282,9 +282,13 @@ const Pipeline = struct {
     }
 };
 
-pub const Preset = union(enum) { playlist: usize, mashup: [:0]const u8 };
+pub const PlaylistPreset = struct { index: usize, data: ?[:0]const u8 = null };
+pub const Preset = union(enum) { playlist: PlaylistPreset, mashup: [:0]const u8, bundled: pm.PresetSource };
+pub const DeckB = union(enum) { startup, off, bundled: pm.PresetSource };
 
 pub const Scene = struct {
+    const alloc = std.heap.c_allocator;
+
     a: *pm.Deck,
     b: ?*pm.Deck = null,
     pipeline: Pipeline,
@@ -292,6 +296,10 @@ pub const Scene = struct {
     next_preset: usize = 0,
     next_switch: u64 = 0,
     preset: ?Preset = null,
+    // A scene owns a fallback snapshot until the controller adopts it or
+    // commits a replacement. Other snapshots are borrowed from the controller.
+    fallback_data: ?[:0]const u8 = null,
+    deck_b: DeckB = .startup,
     opts: Options,
     library: pm.Library,
 
@@ -299,13 +307,12 @@ pub const Scene = struct {
     pub fn init(opts: Options, library: pm.Library) !Scene {
         const a = try pm.Deck.create("A", opts);
         errdefer a.deinit();
-        const b = if (library.deck_b != null) try pm.Deck.create("B", opts) else null;
-        errdefer if (b) |deck| deck.deinit();
         const pipeline = try Pipeline.init();
-        return .{ .a = a, .b = b, .pipeline = pipeline, .opts = opts, .library = library };
+        return .{ .a = a, .pipeline = pipeline, .opts = opts, .library = library };
     }
 
     pub fn deinit(self: Scene) void {
+        if (self.fallback_data) |data| alloc.free(data);
         self.pipeline.deinit();
         if (self.b) |deck| deck.deinit();
         self.a.deinit();
@@ -326,9 +333,57 @@ pub const Scene = struct {
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
         state(self.size);
         switch (preset) {
-            .playlist => |index| try self.a.loadPath(self.library.paths[index], self.library.bundledDir(self.library.paths_kind), smooth),
+            .playlist => |entry| if (entry.data) |data|
+                try self.a.loadData(self.library.paths[entry.index], data, smooth)
+            else
+                try self.a.loadPath(self.library.paths[entry.index], self.library.bundledDir(self.library.paths_kind), smooth),
             .mashup => |data| try self.a.loadData("mashup", data, smooth),
+            .bundled => |preset_data| try self.a.loadData(preset_data.name, preset_data.data, smooth),
         }
+    }
+
+    pub fn commitPreset(self: *Scene, preset: Preset) void {
+        if (self.fallback_data) |data| alloc.free(data);
+        self.fallback_data = null;
+        self.preset = preset;
+    }
+
+    fn activeB(self: *const Scene) ?*pm.Deck {
+        return if (self.deck_b == .off or (self.deck_b == .startup and self.library.deck_b == null)) null else self.b;
+    }
+
+    pub fn loadDeckB(self: *Scene, selection: DeckB, smooth: bool) !void {
+        if (selection == .off or (selection == .startup and self.library.deck_b == null)) {
+            self.releaseB();
+            return;
+        }
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        state(self.size);
+        const fresh = self.b == null;
+        const transition = smooth and self.activeB() != null;
+        const deck = self.b orelse try pm.Deck.create("B", self.opts);
+        self.b = deck;
+        errdefer if (fresh) self.releaseB();
+        if (fresh) {
+            try self.pipeline.b.resize(self.size);
+            deck.resize(self.size.w, self.size.h);
+            c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        }
+        switch (selection) {
+            .startup => if (self.library.deck_b_snapshot) |preset|
+                try deck.loadData(preset.name, preset.data, transition)
+            else
+                try deck.loadPath(self.library.deck_b.?, self.library.bundledDir(self.library.deck_b_kind), transition),
+            .bundled => |preset| try deck.loadData(preset.name, preset.data, transition),
+            .off => unreachable,
+        }
+    }
+
+    fn releaseB(self: *Scene) void {
+        if (self.b) |deck| deck.deinit();
+        self.b = null;
+        self.pipeline.b.deinit();
+        self.pipeline.b = .{};
     }
 
     fn cycle(self: *Scene, now: u64, startup: bool) !void {
@@ -343,10 +398,15 @@ pub const Scene = struct {
         self.next_switch = now +| @as(u64, @intFromFloat(self.opts.preset_duration * std.time.ns_per_s));
         for (0..paths.len) |_| {
             const index = self.next_preset;
-            const path = paths[index];
             self.next_preset = (self.next_preset + 1) % paths.len;
-            self.a.loadPath(path, self.library.bundledDir(self.library.paths_kind), false) catch continue;
-            self.preset = .{ .playlist = index };
+            const data = if (self.opts.live_control) self.library.readPlaylist(alloc, index) catch continue else null;
+            const preset: Preset = .{ .playlist = .{ .index = index, .data = data } };
+            self.loadPreset(preset, false) catch {
+                if (data) |snapshot| alloc.free(snapshot);
+                continue;
+            };
+            self.commitPreset(preset);
+            self.fallback_data = data;
             return;
         }
         if (startup) return error.PresetSwitchFailed;
@@ -354,6 +414,10 @@ pub const Scene = struct {
     }
 
     pub fn draw(self: *Scene, size: Size, audio: AudioFrame, now: u64, initial: ?Preset) !void {
+        try self.drawTimed(size, audio, now, @as(f32, @floatFromInt(now)) / std.time.ns_per_s, initial);
+    }
+
+    pub fn drawTimed(self: *Scene, size: Size, audio: AudioFrame, now: u64, time: f32, initial: ?Preset) !void {
         const first = self.size.w == 0;
         if (size.w != self.size.w or size.h != self.size.h) {
             try self.pipeline.a.resize(size);
@@ -365,9 +429,12 @@ pub const Scene = struct {
             self.size = size;
         }
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
-        if (first) {
-            if (self.b) |b| try b.loadPath(self.library.deck_b.?, self.library.bundledDir(self.library.deck_b_kind), false);
-        }
+        if (first) self.loadDeckB(self.deck_b, false) catch |err| {
+            if (self.deck_b != .bundled) return err;
+            // An override accepted without a renderable output may not compile.
+            self.deck_b = .startup;
+            try self.loadDeckB(.startup, false);
+        };
         if (first and initial != null) {
             // A deferred switch may fail if its source disappeared or the
             // output cannot compile it. Use the startup source rather than blanking.
@@ -375,10 +442,11 @@ pub const Scene = struct {
                 self.preset = initial;
             } else |_| try self.cycle(now, true);
         } else try self.cycle(now, first);
-        self.a.feed(self.b, audio.pcm);
+        const b = self.activeB();
+        self.a.feed(b, audio.pcm);
         try self.pipeline.a.capture(self.a, size);
-        if (self.b) |deck| try self.pipeline.b.capture(deck, size);
-        self.pipeline.draw(size, self.b != null, self.opts.fx, audio.energy, now);
+        if (b) |deck| try self.pipeline.b.capture(deck, size);
+        self.pipeline.draw(size, b != null, self.opts.fx, audio.energy, time);
         const err = c.glGetError();
         if (err != c.GL_NO_ERROR) {
             std.log.err("OpenGL frame failed (0x{x})", .{err});

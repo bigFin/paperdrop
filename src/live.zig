@@ -12,6 +12,11 @@ const Audio = @import("audio.zig").Input;
 const AudioFrame = @import("audio.zig").Frame;
 const Options = @import("cli.zig").Options;
 const protocol = @import("control.zig");
+// Zig 0.15.2's std.posix.POLL omits the Linux read-half-close bit.
+const poll_rdhup: i16 = @cImport({
+    @cDefine("_GNU_SOURCE", "1");
+    @cInclude("poll.h");
+}).POLLRDHUP;
 
 const alloc = std.heap.c_allocator;
 const eq = std.mem.eql;
@@ -238,7 +243,7 @@ const Output = struct {
         const factor = o.scale120();
         return .{ .w = @intCast((o.width * factor + 60) / 120), .h = @intCast((o.height * factor + 60) / 120) };
     }
-    fn render(o: *Output, r: gl.Egl, opts: Options, library: pm.Library, frame: AudioFrame, now: u64, initial: ?gl.Preset) !void {
+    fn render(o: *Output, r: gl.Egl, opts: Options, library: pm.Library, frame: AudioFrame, now: u64, initial: ?gl.Preset, deck_b: gl.DeckB) !void {
         const size = o.bufferSize();
         if (o.dirty) {
             if (o.viewport) |vp| vp.setDestination(@intCast(o.width), @intCast(o.height)) else o.surface.?.setBufferScale(@intCast(o.scale));
@@ -256,7 +261,10 @@ const Output = struct {
         }
         try r.current(o.egl);
         r.uncap();
-        if (o.scene == null) o.scene = try gl.Scene.init(opts, library);
+        if (o.scene == null) {
+            o.scene = try gl.Scene.init(opts, library);
+            o.scene.?.deck_b = deck_b;
+        }
         try o.scene.?.draw(size, frame, now, initial);
         try r.swap(o.egl);
     }
@@ -431,8 +439,9 @@ fn wait(display: *wl.Display, status: *Status, timeout: i32, input: *Audio, watc
         .{ .fd = status.signal, .events = posix.POLL.IN, .revents = 0 },
         capture[0],
         capture[1],
-        // Even with events=0 a pipe reports hangup while replies are blocked.
-        .{ .fd = if (watch_control) posix.STDIN_FILENO else -1, .events = if (buffered and status.blocked()) 0 else posix.POLL.IN, .revents = 0 },
+        // Pipes report HUP unconditionally; sockets need RDHUP requested
+        // even while reply backpressure prevents reading further commands.
+        .{ .fd = if (watch_control) posix.STDIN_FILENO else -1, .events = poll_rdhup | (if (buffered and status.blocked()) @as(i16, 0) else posix.POLL.IN), .revents = 0 },
         .{ .fd = if (status.blocked()) status.fd.? else -1, .events = posix.POLL.OUT, .revents = 0 },
     };
     switch (display.flush()) {
@@ -452,7 +461,7 @@ fn wait(display: *wl.Display, status: *Status, timeout: i32, input: *Audio, watc
     if (fds[4].revents & (posix.POLL.NVAL | posix.POLL.ERR) != 0) return error.InvalidControlInput;
     return .{
         .readable = fds[4].revents & posix.POLL.IN != 0,
-        .hangup = fds[4].revents & posix.POLL.HUP != 0,
+        .hangup = fds[4].revents & (poll_rdhup | posix.POLL.HUP) != 0,
     };
 }
 
@@ -462,6 +471,7 @@ const Control = struct {
     start: usize = 0,
     end: usize = 0,
     preset: ?gl.Preset = null,
+    deck_b: gl.DeckB = .startup,
     cursor: usize = 0,
     next_switch: ?u64 = null,
     input_closed: bool = false,
@@ -474,35 +484,70 @@ const Control = struct {
     }
 
     fn deinit(self: *Control) void {
-        if (self.preset) |old| if (old == .mashup) alloc.free(old.mashup);
+        self.freePreset();
+        if (self.deck_b == .bundled) alloc.free(self.deck_b.bundled.data);
     }
 
-    fn switchTo(self: *Control, preset: gl.Preset, env: *Registry, r: gl.Egl) !void {
+    fn freePreset(self: *Control) void {
+        if (self.preset) |old| switch (old) {
+            .mashup => |data| alloc.free(data),
+            .bundled => |preset| alloc.free(preset.data),
+            .playlist => |entry| if (entry.data) |data| alloc.free(data),
+        };
+    }
+
+    const Change = union(enum) {
+        a: gl.Preset,
+        b: gl.DeckB,
+
+        fn load(change: Change, o: *Output, scene: *gl.Scene, r: gl.Egl, smooth: bool) !void {
+            try r.current(o.egl);
+            switch (change) {
+                .a => |preset| try scene.loadPreset(preset, smooth),
+                .b => |selection| try scene.loadDeckB(selection, smooth),
+            }
+        }
+    };
+
+    fn switchTo(self: *Control, change: Change, env: *Registry, r: gl.Egl) !void {
         for (env.outputs.items, 0..) |o, i| {
             const scene = o.switchable() orelse continue;
             errdefer for (env.outputs.items[0..i]) |earlier| {
                 const switched = earlier.switchable() orelse continue;
-                restore(earlier, switched, r) catch |err| {
+                // No frame was drawn since the tentative switch. Cancel any
+                // pending blend before the compositor can present it.
+                const restore: Change = switch (change) {
+                    .a => .{ .a = switched.preset.? },
+                    .b => .{ .b = switched.deck_b },
+                };
+                restore.load(earlier, switched, r, false) catch |err| {
                     std.log.err("cannot restore preset on output {s}: {s}; reopening layer", .{ earlier.name orelse "(unnamed)", @errorName(err) });
                     earlier.closed = true;
                 };
             };
-            try r.current(o.egl);
-            try scene.loadPreset(preset, true);
+            try change.load(o, scene, r, true);
         }
-        for (env.outputs.items) |o| if (o.switchable()) |scene| {
-            scene.preset = preset;
+        for (env.outputs.items) |o| if (o.switchable()) |scene| switch (change) {
+            .a => |preset| scene.commitPreset(preset),
+            .b => |selection| scene.deck_b = selection,
         };
-        self.deinit();
-        self.preset = preset;
-        if (preset == .playlist) self.cursor = preset.playlist;
+        switch (change) {
+            .a => |preset| {
+                self.freePreset();
+                self.preset = preset;
+                if (preset == .playlist) self.cursor = preset.playlist.index;
+            },
+            .b => |selection| {
+                if (self.deck_b == .bundled) alloc.free(self.deck_b.bundled.data);
+                self.deck_b = selection;
+            },
+        }
     }
 
-    fn restore(o: *Output, scene: *gl.Scene, r: gl.Egl) !void {
-        try r.current(o.egl);
-        // No frame has been drawn since the tentative switch. Cancel it
-        // immediately so projectM never blends the rejected preset on screen.
-        try scene.loadPreset(scene.preset.?, false);
+    fn switchPlaylist(self: *Control, library: pm.Library, index: usize, env: *Registry, r: gl.Egl) !void {
+        const data = try library.readPlaylist(alloc, index);
+        errdefer alloc.free(data);
+        try self.switchTo(.{ .a = .{ .playlist = .{ .index = index, .data = data } } }, env, r);
     }
 
     fn command(self: *Control, line: protocol.Line, opts: *Options, library: pm.Library, env: *Registry, r: gl.Egl, now: u64) !void {
@@ -517,14 +562,31 @@ const Control = struct {
                 if (!library.playlist) return error.NoPlaylist;
                 const len = library.paths.len;
                 const index = if (cmd == .next) (self.cursor + 1) % len else (self.cursor + len - 1) % len;
-                try self.switchTo(.{ .playlist = index }, env, r);
+                try self.switchPlaylist(library, index, env, r);
                 self.resetTimer(opts.*, now);
             },
             .mashup => |seed| {
                 const data = try library.roll(alloc, opts.mashup_dir, seed);
                 errdefer alloc.free(data);
-                try self.switchTo(.{ .mashup = data }, env, r);
+                try self.switchTo(.{ .a = .{ .mashup = data } }, env, r);
                 self.resetTimer(opts.*, now);
+            },
+            .preset => |name| {
+                const preset = try library.readBundled(alloc, name);
+                errdefer alloc.free(preset.data);
+                try self.switchTo(.{ .a = .{ .bundled = preset } }, env, r);
+                if (library.playlist and library.paths_kind == .bundled) {
+                    for (library.paths, 0..) |path, i| if (eq(u8, path, preset.name)) {
+                        self.cursor = i;
+                        break;
+                    };
+                }
+                self.resetTimer(opts.*, now);
+            },
+            .deck_b => |name| {
+                const selection: gl.DeckB = if (name) |basename| .{ .bundled = try library.readBundled(alloc, basename) } else .off;
+                errdefer if (selection == .bundled) alloc.free(selection.bundled.data);
+                try self.switchTo(.{ .b = selection }, env, r);
             },
         }
     }
@@ -544,7 +606,7 @@ const Control = struct {
     }
 
     fn receive(self: *Control, opts: *Options, library: pm.Library, env: *Registry, r: gl.Egl, status: *Status, event: Wait, now: u64) !bool {
-        // POLLHUP means the writer closed, not that the kernel input queue is
+        // A hangup means the writer closed, not that the kernel input queue is
         // empty. Keep draining commands and replies in order, but don't let
         // a supervisor that never reads its status pipe prevent shutdown.
         self.input_closed = self.input_closed or event.hangup;
@@ -631,7 +693,7 @@ pub fn run(original_opts: Options, library: pm.Library, input: *Audio, status: *
             control.resetTimer(opts, now);
             for (1..library.paths.len + 1) |step| {
                 const candidate = (control.cursor + step) % library.paths.len;
-                control.switchTo(.{ .playlist = candidate }, &env, r) catch continue;
+                control.switchPlaylist(library, candidate, &env, r) catch continue;
                 break;
             } else std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
         }
@@ -651,13 +713,15 @@ pub fn run(original_opts: Options, library: pm.Library, input: *Audio, status: *
             active = true;
             if (o.dirty or tick) {
                 if (frame == null) frame = input.frame(opts.fps, now);
-                try o.render(r, opts, library, frame.?, now, control.preset);
-                if (opts.live_control and library.playlist and control.preset == null) {
-                    // Keep the initial fallback selection (e.g. if a catalog
-                    // entry vanished before its first load) on all outputs.
-                    control.preset = o.scene.?.preset.?;
-                    control.cursor = control.preset.?.playlist;
-                    control.resetTimer(opts, now);
+                try o.render(r, opts, library, frame.?, now, control.preset, control.deck_b);
+                if (opts.live_control and control.preset == null and o.scene.?.preset.? == .playlist) {
+                    // Adopt the first drawable startup choice and its bytes,
+                    // so later outputs get exactly the same source.
+                    const scene = &o.scene.?;
+                    control.preset = scene.preset;
+                    scene.fallback_data = null;
+                    control.cursor = control.preset.?.playlist.index;
+                    if (library.playlist) control.resetTimer(opts, now);
                 }
                 if (opts.status_fd != null and !o.committed) {
                     // EGL has swapped the buffer, unlike the empty commit in open().

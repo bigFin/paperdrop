@@ -1,0 +1,71 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: mirrored cobalt and silver on rolling liquid metal.
+
+[preset00]
+preset_name=22-liquid-mercury
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.958
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.81
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.8
+fWarpScale=1.1
+fZoomExponent=1.0
+zoom=1.004
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.060
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.65
+wavecode_0_g=0.75
+wavecode_0_b=1.0
+shapecode_0_enabled=1
+shapecode_0_sides=40
+shapecode_0_additive=1
+shapecode_0_rad=0.12
+shapecode_0_r=0.42
+shapecode_0_g=0.57
+shapecode_0_b=0.94
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.10 + 0.22*min(mid_att+0.2*bass_att,2);
+wave_0_per_point1=x = sample + 0.06*value1; y = 0.5 + 0.085*sin(sample*12+time) + 0.055*value2;
+shape_0_per_frame1=x = 0.5 + 0.19*cos(time*0.63); y = 0.49 + 0.09*sin(time*0.77); rad = 0.10 + 0.037*min(bass_att,2); a = 0.16;
+per_frame_1=zoom = 1.004 + 0.011*min(bass_att,2);
+per_frame_2=rot = 0.005*cos(time*0.38);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv-0.5;
+warp_4=`  float2 flow = float2(sin(p.y*23.0+time),cos(p.x*16.0-time*0.82));
+warp_5=`  ret = GetMain(uv+flow*(0.012+0.008*saturate(bass_att)));
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv-0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*1.24;
+comp_5=`  float kick = saturate(bass_att*0.56+mid_att*0.21);
+comp_6=`  float d = 0.7*sin(13.0*p.x-8.0*p.y+t)+0.5*cos(21.0*p.y+5.0*p.x-1.16*t);
+comp_7=`  float q = 11.0*p.y+6.0*p.x+2.7*d+0.3*t;
+comp_8=`  float refl = sin(q+1.8*sin(8.0*p.x+0.9*t-3.0*p.y));
+comp_9=`  float bands = smoothstep(-0.55,0.27,refl);
+comp_10=`  float gleam = pow(saturate(cos(q+0.48))*saturate(0.65+0.35*cos(7.0*p.x-d)),9.0);
+comp_11=`  float3 col = lerp(float3(0.023,0.072,0.21),float3(0.56,0.67,0.78),bands)*(0.66+0.30*cos(3.0*p.x+d));
+comp_12=`  col += float3(0.57,0.80,1.0)*gleam*(0.85+0.45*kick)+float3(0.12,0.23,0.65)*pow(saturate(-refl),6.0);
+comp_13=`  ret = col + GetMain(uv)*0.15;
+comp_14=`}
