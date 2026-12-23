@@ -9,6 +9,7 @@ const wp = wayland.wp;
 const gl = @import("compositor.zig");
 const pm = @import("projectm.zig");
 const Audio = @import("audio.zig").Input;
+const AudioFrame = @import("audio.zig").Frame;
 const Options = @import("cli.zig").Options;
 
 const alloc = std.heap.c_allocator;
@@ -181,7 +182,7 @@ const Output = struct {
         const factor = o.scale120();
         return .{ .w = @intCast((o.width * factor + 60) / 120), .h = @intCast((o.height * factor + 60) / 120) };
     }
-    fn render(o: *Output, r: gl.Egl, opts: Options, library: pm.Library, pcm: []const f32, now: u64) !void {
+    fn render(o: *Output, r: gl.Egl, opts: Options, library: pm.Library, frame: AudioFrame, now: u64) !void {
         const size = o.bufferSize();
         if (o.dirty) {
             if (o.viewport) |vp| vp.setDestination(@intCast(o.width), @intCast(o.height)) else o.surface.?.setBufferScale(@intCast(o.scale));
@@ -200,7 +201,7 @@ const Output = struct {
         try r.current(o.egl);
         r.uncap();
         if (o.scene == null) o.scene = try gl.Scene.init(opts, library);
-        try o.scene.?.draw(size, pcm, now);
+        try o.scene.?.draw(size, frame, now);
         try r.swap(o.egl);
     }
     fn closeLayer(o: *Output, r: gl.Egl) !void {
@@ -404,7 +405,7 @@ pub fn run(opts: Options, library: pm.Library, input: *Audio, status: *Status) !
         const now = timer.read();
         const tick = deadline != null and now >= deadline.?;
         var active = false;
-        var pcm: ?[]const f32 = null;
+        var frame: ?AudioFrame = null;
         try env.reconcile(r, now);
         var retry: ?u64 = null;
         var new_commit = false;
@@ -421,8 +422,8 @@ pub fn run(opts: Options, library: pm.Library, input: *Audio, status: *Status) !
             // Don't let a covered output hold up the others.
             active = true;
             if (o.dirty or tick) {
-                if (pcm == null) pcm = input.read(opts.fps);
-                try o.render(r, opts, library, pcm.?, now);
+                if (frame == null) frame = input.frame(opts.fps, now);
+                try o.render(r, opts, library, frame.?, now);
                 if (opts.status_fd != null and !o.committed) {
                     // EGL has swapped the buffer, unlike the empty commit in open().
                     o.surface.?.commit();

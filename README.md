@@ -15,6 +15,10 @@ nix build .
   --deck-b-bundled 07-kaleido-lotus.milk --blend-mode screen \
   --test-beat --export-still-png preview.png
 ./result/bin/paperdrop --mashup-seed 42 --test-beat --export-still-png mashup.png
+./result/bin/paperdrop --mashup-seed 42 --export-mashup mashup.milk
+./result/bin/paperdrop --preview-live --bundled-preset 10-aurora-warp.milk \
+  --deck-b-bundled 07-kaleido-lotus.milk --blend-mode beat-crossfade \
+  --bloom 0.6 --test-beat --frames 6 > preview.rgba-stream
 ~~~
 
 The default is a click-through wallpaper across all Wayland outputs. Use
@@ -53,16 +57,37 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   from the sorted bundled catalog; they may repeat. Add `--mashup-dir DIR`
   to use a different catalog, or use `--mashup-dir DIR` alone for a random
   mashup. Deck A takes only one source option; Deck B stays fixed.
-- Blend weight defaults to 0.5 with Deck B, otherwise 0. The kaleidoscope and
-  color grade work with either one or two decks. See `--help` for ranges.
+  Add `--export-mashup PATH` to save the splice as a `.milk` file without
+  starting graphics or audio. It atomically replaces a regular file and
+  rejects directories, symlinks, and special files.
+- Blend weight defaults to 0.5 with Deck B, otherwise 0. In `radial-split`,
+  Deck A is inside a circle that shrinks as weight moves toward Deck B.
+  `beat-crossfade` uses PCM energy to animate the mix, and uses the weight
+  alone when silent. `spiral-wipe` sweeps an animated spiral across the frame.
+  Use `--mirror horizontal|vertical|quad` to fold the image across one or both
+  axes and `--bloom 0..1` to add glow around highlights. Mirror, bloom,
+  kaleidoscope, and color grade work with either one or two decks.
+
+## Headless live preview
+
+`--preview-live` uses the same headless compositor as PNG export, without a
+Wayland connection or PipeWire capture. It runs silently by default or uses
+`--test-beat`. The default size is 384×216 at 24 FPS. Use `--width`, `--height`,
+and `--fps 1..60` to override it.
+
+Stdout starts with `paperdrop-live/1 <width> <height> rgba8\n`, followed by
+`width * height * 4` raw bytes per frame in top-to-bottom row order. There
+are no separators between frames. Logs go to stderr. `--frames N` stops after
+exactly N frames; without it, close the read end or send SIGINT or SIGTERM to
+stop. If stopped during a write, discard any incomplete final frame.
 
 ## Status pipe and development
 
 Pass an inherited writable descriptor >=3 via `--status-fd FD`. The engine emits
 `READY\n` after the first real buffer on each selected output,
 `WAITING_FOR_OUTPUT\n` if no selected output is present, and best-effort
-`ERROR <name>\n` on a fatal runtime failure. Status is not available for still
-export. ProjectM preset-switch failure callbacks also go to stderr.
+`ERROR <name>\n` on a fatal runtime failure. Status is only available in
+Wayland mode. ProjectM preset-switch failure callbacks also go to stderr.
 
 ~~~sh
 nix develop -c zig build test

@@ -10,11 +10,15 @@ pub const usage =
     \\   --mashup MOTION,OVERLAYS,WARP,COMP | --mashup-dir DIR [--mashup-seed U64] |
     \\   --mashup-seed U64] [--preset-duration SECONDS]
     \\  [--deck-b PATH | --deck-b-bundled FILENAME]
-    \\  [--blend-mode mix|add|screen|multiply|difference|luma-key|wipe]
+    \\  [--blend-mode mix|add|screen|multiply|difference|luma-key|wipe|radial-split|beat-crossfade|spiral-wipe]
     \\  [--blend-weight 0..1] [--kaleidoscope 1|2|4|6] [--hue-shift DEGREES]
+    \\  [--bloom 0..1] [--mirror off|horizontal|vertical|quad]
     \\  [--saturation 0..2] [--brightness 0..2] [--beat-sensitivity FLOAT]
     \\  [--audio [--audio-source desktop|mic] | --test-beat]
     \\  [--status-fd FD | --export-still-png PATH [--width PX] [--height PX] [--frames N]]
+    \\paperdrop --export-mashup PATH (--mashup MOTION,OVERLAYS,WARP,COMP | --mashup-dir DIR [--mashup-seed U64] | --mashup-seed U64)
+    \\paperdrop --preview-live [preset and compositor options] [--width PX] [--height PX] [--fps 1..60] [--frames N] [--test-beat]
+    \\  Live preview writes top-down RGBA8 to stdout (default 384x216 at 24 fps); no audio capture.
     \\paperdrop --list-bundled-presets
     \\paperdrop --help | --version
     \\Bundled selectors take .milk basenames. A seed without DIR uses bundled presets.
@@ -44,9 +48,11 @@ pub const Options = struct {
     dismiss: bool = false,
     status_fd: ?i32 = null,
     still: ?[]const u8 = null,
+    export_mashup: ?[]const u8 = null,
+    preview_live: bool = false,
     width: i32 = 1280,
     height: i32 = 720,
-    frames: u32 = 30,
+    frames: ?u32 = null,
 
     pub fn parse(args: []const []const u8) !Options {
         // Check before --help and --version can return early in either order.
@@ -59,13 +65,15 @@ pub const Options = struct {
         var opts: Options = .{};
         var weight: ?f32 = null;
         var source_set = false;
-        var still_options = false;
+        var fps: ?u32 = null;
+        var width: ?i32 = null;
+        var height: ?i32 = null;
         var i: usize = 0;
         args_loop: while (i < args.len) : (i += 1) {
             const key = args[i];
             if (eq(u8, key, "--help")) return error.Help;
             if (eq(u8, key, "--version")) return error.Version;
-            inline for (.{ "audio", "test-beat", "screensaver", "dismiss-on-input" }, .{ "audio", "test_beat", "screensaver", "dismiss" }) |flag, field| {
+            inline for (.{ "audio", "test-beat", "screensaver", "dismiss-on-input", "preview-live" }, .{ "audio", "test_beat", "screensaver", "dismiss", "preview_live" }) |flag, field| {
                 if (eq(u8, key, "--" ++ flag)) {
                     @field(opts, field) = true;
                     continue :args_loop;
@@ -109,6 +117,10 @@ pub const Options = struct {
                 opts.fx.blend = std.meta.stringToEnum(effects.Blend, value) orelse return error.InvalidBlendMode;
             } else if (eq(u8, key, "--blend-weight")) {
                 weight = try bounded(f32, value, 0, 1);
+            } else if (eq(u8, key, "--bloom")) {
+                opts.fx.bloom = try bounded(f32, value, 0, 1);
+            } else if (eq(u8, key, "--mirror")) {
+                opts.fx.mirror = std.meta.stringToEnum(effects.Mirror, value) orelse return error.InvalidMirror;
             } else if (eq(u8, key, "--kaleidoscope")) {
                 opts.fx.sectors = switch (try std.fmt.parseInt(u32, value, 10)) {
                     1, 2, 4, 6 => |n| @intCast(n),
@@ -126,7 +138,7 @@ pub const Options = struct {
             } else if (eq(u8, key, "--output")) {
                 opts.output = value;
             } else if (eq(u8, key, "--fps")) {
-                opts.fps = try positive(u32, value, 240);
+                fps = try positive(u32, value, 240);
             } else if (eq(u8, key, "--status-fd")) {
                 for (value) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidStatusFd;
                 const fd = std.fmt.parseInt(u31, value, 10) catch return error.InvalidStatusFd;
@@ -134,15 +146,14 @@ pub const Options = struct {
                 opts.status_fd = fd;
             } else if (eq(u8, key, "--export-still-png")) {
                 opts.still = value;
+            } else if (eq(u8, key, "--export-mashup")) {
+                opts.export_mashup = value;
             } else if (eq(u8, key, "--width")) {
-                opts.width = try positive(i32, value, 8192);
-                still_options = true;
+                width = try positive(i32, value, 8192);
             } else if (eq(u8, key, "--height")) {
-                opts.height = try positive(i32, value, 8192);
-                still_options = true;
+                height = try positive(i32, value, 8192);
             } else if (eq(u8, key, "--frames")) {
                 opts.frames = try positive(u32, value, std.math.maxInt(u32));
-                still_options = true;
             } else return error.UnknownOption;
         }
         var selections: usize = 0;
@@ -153,8 +164,18 @@ pub const Options = struct {
         if (selections > 1 or (opts.deck_b != null and opts.deck_b_bundled != null)) return error.ConflictingPresetOptions;
         if ((opts.audio and opts.test_beat) or (source_set and !opts.audio)) return error.ConflictingAudioOptions;
         if (opts.dismiss and !opts.screensaver) return error.DismissRequiresScreensaver;
-        if (opts.still != null and (opts.status_fd != null or opts.output != null or opts.screensaver)) return error.ConflictingExportOptions;
-        if (still_options and opts.still == null) return error.ConflictingExportOptions;
+        const wayland_options = opts.status_fd != null or opts.output != null or opts.screensaver;
+        if (opts.still != null and wayland_options) return error.ConflictingExportOptions;
+        if (opts.export_mashup != null) {
+            if (wayland_options or opts.still != null or opts.preview_live or opts.audio) return error.ConflictingExportOptions;
+            if (opts.mashup == null and opts.mashup_dir == null and opts.mashup_seed == null) return error.MashupSourceRequired;
+        }
+        if (opts.preview_live and (wayland_options or opts.still != null or opts.audio)) return error.ConflictingPreviewOptions;
+        if ((width != null or height != null or opts.frames != null) and opts.still == null and !opts.preview_live) return error.ConflictingExportOptions;
+        opts.fps = fps orelse if (opts.preview_live) 24 else 60;
+        if (opts.preview_live and opts.fps > 60) return error.OutOfRange;
+        opts.width = width orelse if (opts.preview_live) 384 else 1280;
+        opts.height = height orelse if (opts.preview_live) 216 else 720;
         opts.fx.weight = weight orelse (if (opts.deck_b != null or opts.deck_b_bundled != null) @as(f32, 0.5) else 0);
         return opts;
     }
@@ -251,4 +272,61 @@ test "CLI accepts stand-alone mashup seeds and rejects competing Deck A sources"
     }
     try std.testing.expectError(error.ConflictingPresetOptions, Options.parse(&.{ "--bundled-preset", "a.milk", "--mashup-dir", "presets" }));
     try std.testing.expectError(error.ConflictingPresetOptions, Options.parse(&.{ "--bundled-preset", "a.milk", "--mashup-seed", "42" }));
+}
+
+test "CLI accepts all blend and mirror values and bounds bloom" {
+    for (std.enums.values(effects.Blend)) |mode| {
+        try std.testing.expectEqual(mode, (try Options.parse(&.{ "--blend-mode", @tagName(mode) })).fx.blend);
+    }
+    for (std.enums.values(effects.Mirror)) |mirror| {
+        try std.testing.expectEqual(mirror, (try Options.parse(&.{ "--mirror", @tagName(mirror) })).fx.mirror);
+    }
+    for ([_][]const u8{ "-0.1", "1.01", "nan", "inf" }) |bad| {
+        try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--bloom", bad }));
+    }
+    try std.testing.expectError(error.InvalidMirror, Options.parse(&.{ "--mirror", "diagonal" }));
+    try std.testing.expectEqual(@as(f32, 0.8), (try Options.parse(&.{ "--bloom", "0.8" })).fx.bloom);
+}
+
+test "CLI selects preview-specific defaults and accepts bounded stream overrides in either order" {
+    const preview = try Options.parse(&.{"--preview-live"});
+    try std.testing.expect(preview.preview_live and !preview.audio and !preview.test_beat and preview.frames == null);
+    try std.testing.expect(preview.width == 384 and preview.height == 216 and preview.fps == 24);
+    const tuned = try Options.parse(&.{ "--fps", "60", "--width", "257", "--preview-live", "--height", "120", "--frames", "6", "--test-beat" });
+    try std.testing.expect(tuned.preview_live and tuned.test_beat and tuned.frames.? == 6);
+    try std.testing.expect(tuned.width == 257 and tuned.height == 120 and tuned.fps == 60);
+    const still = try Options.parse(&.{ "--export-still-png", "out.png", "--fps", "240" });
+    try std.testing.expect(still.width == 1280 and still.height == 720 and still.fps == 240 and !still.preview_live);
+    try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--fps", "61", "--preview-live" }));
+    try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--preview-live", "--fps", "0" }));
+    try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--preview-live", "--frames", "0" }));
+    try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--preview-live", "--width", "8193" }));
+    try std.testing.expectError(error.ConflictingExportOptions, Options.parse(&.{ "--frames", "3" }));
+}
+
+test "CLI requires a mashup source for export and rejects mixed runtime modes in both orders" {
+    const export_mashup = [_][]const u8{ "--export-mashup", "out.milk" };
+    const seed = [_][]const u8{ "--mashup-seed", "42" };
+    const preview = [_][]const u8{"--preview-live"};
+    try std.testing.expectError(error.MashupSourceRequired, Options.parse(&export_mashup));
+    try std.testing.expectError(error.MashupSourceRequired, Options.parse(&(export_mashup ++ [_][]const u8{ "--preset", "a.milk" })));
+    for ([_][2][]const u8{ seed, .{ "--mashup", "a,b,c,d" }, .{ "--mashup-dir", "presets" } }) |source| {
+        try std.testing.expectEqualStrings("out.milk", (try Options.parse(&(source ++ export_mashup))).export_mashup.?);
+        try std.testing.expect((try Options.parse(&(preview ++ source))).preview_live);
+    }
+    inline for (.{
+        [_][]const u8{"--audio"},
+        [_][]const u8{ "--status-fd", "3" },
+        [_][]const u8{ "--output", "DP-1" },
+        [_][]const u8{"--screensaver"},
+        [_][]const u8{ "--export-still-png", "out.png" },
+    }) |other| {
+        try std.testing.expectError(error.ConflictingExportOptions, Options.parse(&(other ++ seed ++ export_mashup)));
+        try std.testing.expectError(error.ConflictingExportOptions, Options.parse(&(export_mashup ++ seed ++ other)));
+        try std.testing.expectError(error.ConflictingPreviewOptions, Options.parse(&(other ++ preview)));
+        try std.testing.expectError(error.ConflictingPreviewOptions, Options.parse(&(preview ++ other)));
+    }
+    try std.testing.expectError(error.ConflictingExportOptions, Options.parse(&(preview ++ seed ++ export_mashup)));
+    try std.testing.expectError(error.ConflictingListOptions, Options.parse(&(preview ++ [_][]const u8{"--list-bundled-presets"})));
+    try std.testing.expectError(error.ConflictingListOptions, Options.parse(&([_][]const u8{"--list-bundled-presets"} ++ export_mashup ++ seed)));
 }

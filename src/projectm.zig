@@ -115,10 +115,12 @@ fn checkExtension(path: []const u8) !void {
 
 fn checkedPath(a: std.mem.Allocator, path: []const u8) ![:0]const u8 {
     try checkExtension(path);
-    const file = std.fs.cwd().openFile(path, .{}) catch |err| {
+    // Do not wait for a writer before we know this path is a regular file.
+    const handle = posix.open(path, .{ .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| {
         std.log.err("cannot open preset '{s}': {s}", .{ path, @errorName(err) });
         return err;
     };
+    const file: std.fs.File = .{ .handle = handle };
     defer file.close();
     if ((try file.stat()).kind != .file) return error.NotRegularFile;
     return try a.dupeZ(u8, path);

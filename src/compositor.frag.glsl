@@ -12,7 +12,19 @@ uniform float aspect;
 uniform float hue;
 uniform float saturation;
 uniform float brightness;
+uniform float bloom;
+uniform int mirror;
+uniform float uAudioEnergy;
+uniform float uTime;
+uniform vec2 pixelSize;
 const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+const float tau = 6.28318530718;
+
+vec2 mirrorUV(vec2 st) {
+    if ((mirror & 1) != 0) st.x = min(st.x, 1.0 - st.x);
+    if ((mirror & 2) != 0) st.y = min(st.y, 1.0 - st.y);
+    return st;
+}
 
 vec2 fold(vec2 st) {
     if (sectors == 1) return st;
@@ -25,7 +37,12 @@ vec2 fold(vec2 st) {
     return vec2(cos(theta) / aspect, sin(theta)) * r + 0.5;
 }
 
-vec3 blend(vec3 a, vec3 b) {
+vec3 blend(vec3 a, vec3 b, vec2 st) {
+    // In silence the knob is the crossfade, including at its endpoints.
+    if (mode == 8) {
+        float swing = 0.5 - 0.5 * cos(tau * 1.7 * uTime);
+        return mix(a, b, mix(weight, swing, smoothstep(0.0, 0.7, uAudioEnergy)));
+    }
     if (weight == 0.0) return a;
     if (mode == 1) return a + weight * b;
     if (mode == 2) return mix(a, 1.0 - (1.0 - a) * (1.0 - b), weight);
@@ -35,7 +52,24 @@ vec3 blend(vec3 a, vec3 b) {
     if (mode == 6) {
         if (weight == 1.0) return b;
         float edge = fwidth(uv.x);
-        return mix(a, b, 1.0 - smoothstep(weight - edge, weight + edge, uv.x));
+        return mix(a, b, 1.0 - smoothstep(weight - edge, weight + edge, st.x));
+    }
+    if (mode == 7 || mode == 9) {
+        if (weight == 1.0) return b;
+        vec2 p = (st - 0.5) * vec2(aspect, 1.0);
+        float r = length(p);
+        float corner = 0.5 * length(vec2(aspect, 1.0));
+        if (mode == 7) {
+            float radius = (1.0 - weight) * corner;
+            return mix(a, b, smoothstep(radius - pixelSize.y, radius + pixelSize.y, r));
+        }
+        float angle = r > 0.0 ? atan(p.y, p.x) : 0.0;
+        float sweep = fract(angle / tau + 1.5 * r / corner - 0.35 * uTime);
+        // Feather both sides of the moving band, including its wrapped seam.
+        float edge = clamp(pixelSize.y / max(r, pixelSize.y), 0.001, 0.025);
+        float center = weight * 0.5;
+        float dist = abs(fract(sweep - center + 0.5) - 0.5);
+        return mix(a, b, 1.0 - smoothstep(center - edge, center + edge, dist));
     }
     return mix(a, b, weight);
 }
@@ -51,9 +85,31 @@ vec3 grade(vec3 rgb) {
     return clamp(mix(vec3(dot(rgb, luma)), rgb, saturation) * brightness, 0.0, 1.0);
 }
 
-void main() {
-    vec2 sampleUV = fold(uv);
+vec3 composite(vec2 st) {
+    st = mirrorUV(st);
+    vec2 sampleUV = fold(st);
     vec3 a = texture(deckA, sampleUV).rgb;
-    vec3 rgb = dual ? blend(a, texture(deckB, sampleUV).rgb) : a;
-    color = vec4(grade(rgb), 1.0);
+    return grade(dual ? blend(a, texture(deckB, sampleUV).rgb, st) : a);
+}
+
+const vec2 taps[8] = vec2[8](
+    vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1),
+    vec2(0.55, 0.55), vec2(0.55, -0.55), vec2(-0.55, 0.55), vec2(-0.55, -0.55)
+);
+
+void main() {
+    vec3 rgb = composite(uv);
+    if (bloom > 0.0) {
+        vec3 glow = vec3(0.0);
+        vec2 spread = pixelSize * max(2.5, 0.018 / pixelSize.y);
+        for (int i = 0; i < 8; ++i) {
+            vec3 tap = composite(clamp(uv + taps[i] * spread, 0.0, 1.0));
+            glow += tap * smoothstep(0.45, 0.85, dot(tap, luma));
+        }
+        // Screen with the eight-tap average at up to 75% strength. The cap
+        // preserves headroom and keeps the slope positive for a fixed halo.
+        vec3 halo = glow * (bloom * 0.75 / 8.0);
+        rgb += (1.0 - rgb) * halo;
+    }
+    color = vec4(rgb, 1.0);
 }

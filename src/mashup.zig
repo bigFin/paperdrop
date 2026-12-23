@@ -879,7 +879,10 @@ pub const max_preset_bytes = 8 * 1024 * 1024;
 
 /// Reads one `.milk` preset from disk (max 8 MiB) and parses it.
 pub fn loadFile(allocator: std.mem.Allocator, path: []const u8) !LoadedPreset {
-    return parseOwned(allocator, try std.fs.cwd().readFileAlloc(allocator, path, max_preset_bytes));
+    const file: std.fs.File = .{ .handle = try std.posix.open(path, .{ .NONBLOCK = true, .CLOEXEC = true }, 0) };
+    defer file.close();
+    if ((try file.stat()).kind != .file) return error.NotRegularFile;
+    return loadOpenFile(allocator, file);
 }
 
 /// Reads from an already opened file; the caller retains ownership of the handle.
@@ -891,4 +894,59 @@ fn parseOwned(allocator: std.mem.Allocator, source: []u8) !LoadedPreset {
     errdefer allocator.free(source);
     const dna = try parse(allocator, source);
     return .{ .source = source, .dna = dna, .allocator = allocator };
+}
+
+/// Publish a complete splice without opening/truncating the destination.
+pub fn writeAtomic(path: []const u8, data: []const u8) !void {
+    if (path.len == 0 or path[path.len - 1] == '/') return error.InvalidDestination;
+    var dir = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{});
+    defer dir.close();
+    const basename = std.fs.path.basename(path);
+    try checkDestination(dir, basename);
+    var temp = try dir.atomicFile(basename, .{ .mode = 0o644, .write_buffer = &.{} });
+    defer temp.deinit();
+    try temp.file_writer.file.writeAll(data);
+    try temp.file_writer.file.sync();
+    // Recheck after writing. Neither this check nor rename follows the final
+    // symlink, and both act on the same pinned parent directory.
+    try checkDestination(dir, basename);
+    try temp.finish();
+}
+
+fn checkDestination(dir: std.fs.Dir, basename: []const u8) !void {
+    const posix = std.posix;
+    const stat = posix.fstatat(dir.fd, basename, posix.AT.SYMLINK_NOFOLLOW) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (!posix.S.ISREG(stat.mode)) return error.NotRegularFile;
+}
+
+test "atomic mashup export creates and replaces regular files but refuses directories and symlinks" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const file = try std.fs.path.join(a, &.{ root, "test.milk" });
+    defer a.free(file);
+    const link = try std.fs.path.join(a, &.{ root, "link.milk" });
+    defer a.free(link);
+    const original = "[preset00]\nzoom=1\n";
+    const replacement = "[preset00]\nzoom=2\n";
+
+    try writeAtomic(file, original);
+    const open = try tmp.dir.openFile("test.milk", .{});
+    defer open.close();
+    try writeAtomic(file, replacement);
+    const before = try open.readToEndAlloc(a, 1024);
+    defer a.free(before);
+    try testing.expectEqualStrings(original, before);
+    const after = try tmp.dir.readFileAlloc(a, "test.milk", 1024);
+    defer a.free(after);
+    try testing.expectEqualStrings(replacement, after);
+
+    try tmp.dir.symLink("test.milk", "link.milk", .{});
+    try testing.expectError(error.NotRegularFile, writeAtomic(link, original));
+    try testing.expectError(error.NotRegularFile, writeAtomic(root, original));
 }

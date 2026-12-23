@@ -4,6 +4,7 @@ const cli = @import("cli.zig");
 const pm = @import("projectm.zig");
 const gl = @import("compositor.zig");
 const live = @import("live.zig");
+const dna = @import("mashup.zig");
 const Audio = @import("audio.zig").Input;
 const posix = std.posix;
 const alloc = std.heap.c_allocator;
@@ -29,6 +30,13 @@ pub fn main() !u8 {
         };
         return 0;
     }
+    if (opts.export_mashup) |path| {
+        exportMashup(opts, path) catch |err| {
+            std.log.err("mashup export '{s}': {s}", .{ path, @errorName(err) });
+            return 1;
+        };
+        return 0;
+    }
     if (opts.status_fd) |fd| {
         const flags = std.os.linux.fcntl(fd, posix.F.GETFL, 0);
         const access = flags & 3;
@@ -43,6 +51,7 @@ pub fn main() !u8 {
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, posix.SIG.TERM);
     posix.sigaddset(&mask, posix.SIG.INT);
+    if (opts.preview_live) posix.sigaddset(&mask, posix.SIG.PIPE);
     posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
     const signal = try posix.signalfd(-1, &mask, std.os.linux.SFD.CLOEXEC);
     defer posix.close(signal);
@@ -53,6 +62,18 @@ pub fn main() !u8 {
         return 1;
     };
     return 0;
+}
+
+fn exportMashup(opts: cli.Options, path: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    // Only resolve Deck A: compositor options cannot affect the exported DNA.
+    var source = opts;
+    source.deck_b = null;
+    source.deck_b_bundled = null;
+    const library = try pm.Library.load(arena.allocator(), source);
+    defer library.deinit();
+    try dna.writeAtomic(path, library.splice.?);
 }
 
 fn listBundledPresets() !void {
@@ -91,6 +112,7 @@ fn run(opts: cli.Options, status: *live.Status) !void {
     const library = try pm.Library.load(arena.allocator(), opts);
     defer library.deinit();
     var input: Audio = .{ .beat = opts.test_beat };
+    if (opts.preview_live) return preview(opts, library, &input, status.signal);
     defer input.deinit();
     if (opts.audio) input.start(opts.audio_source, status.signal) catch |err| switch (err) {
         error.Shutdown => return,
@@ -102,17 +124,34 @@ fn run(opts: cli.Options, status: *live.Status) !void {
     } else try live.run(opts, library, &input, status);
 }
 
+const Headless = struct {
+    egl: gl.Egl,
+    surface: gl.Surface,
+    size: gl.Size,
+    scene: gl.Scene,
+
+    fn init(opts: cli.Options, library: pm.Library) !Headless {
+        const egl = try gl.Egl.init(null);
+        errdefer egl.deinit();
+        const size: gl.Size = .{ .w = opts.width, .h = opts.height };
+        const surface = try egl.pbuffer(size);
+        errdefer egl.release(surface);
+        try egl.current(surface);
+        return .{ .egl = egl, .surface = surface, .size = size, .scene = try gl.Scene.init(opts, library) };
+    }
+
+    fn deinit(self: Headless) void {
+        self.scene.deinit();
+        self.egl.release(self.surface);
+        self.egl.deinit();
+    }
+};
+
 fn still(opts: cli.Options, path: [:0]const u8, library: pm.Library, input: *Audio, signal: i32) !void {
-    const egl = try gl.Egl.init(null);
-    defer egl.deinit();
-    const size: gl.Size = .{ .w = opts.width, .h = opts.height };
-    const surface = try egl.pbuffer(size);
-    defer egl.release(surface);
-    try egl.current(surface);
-    var scene = try gl.Scene.init(opts, library);
-    defer scene.deinit();
+    var renderer = try Headless.init(opts, library);
+    defer renderer.deinit();
     var timer = try std.time.Timer.start();
-    for (0..opts.frames) |frame| {
+    for (0..(opts.frames orelse 30)) |frame| {
         const elapsed = @as(u64, @intCast(frame)) * std.time.ns_per_s / opts.fps;
         // Real capture needs time to arrive; silent and synthetic previews can run offline.
         while (true) {
@@ -124,9 +163,83 @@ fn still(opts: cli.Options, path: [:0]const u8, library: pm.Library, input: *Aud
             input.checkChild(fds[1].revents);
             if (timeout == 0 or timer.read() >= elapsed) break;
         }
-        try scene.draw(size, input.read(opts.fps), elapsed);
+        try renderer.scene.draw(renderer.size, input.frame(opts.fps, elapsed), elapsed);
     }
-    try gl.exportPng(path, size);
+    try gl.exportPng(path, renderer.size);
+}
+
+const Stream = struct {
+    const fd = posix.STDOUT_FILENO;
+    signal: i32,
+
+    fn wait(self: Stream, events: i16, timeout_ms: i32) !bool {
+        var fds = [_]posix.pollfd{
+            .{ .fd = self.signal, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = fd, .events = events, .revents = 0 },
+        };
+        _ = try posix.poll(&fds, timeout_ms);
+        if (fds[0].revents != 0 or fds[1].revents & (posix.POLL.ERR | posix.POLL.HUP) != 0) return false;
+        if (fds[1].revents & posix.POLL.NVAL != 0) return error.InvalidStdout;
+        return true;
+    }
+
+    fn write(self: Stream, bytes: []const u8) !bool {
+        var rest = bytes;
+        while (rest.len > 0) {
+            if (!try self.wait(posix.POLL.OUT, -1)) return false;
+            const n = posix.write(fd, rest) catch |err| switch (err) {
+                error.BrokenPipe => return false,
+                error.WouldBlock => continue,
+                else => return err,
+            };
+            if (n == 0) return error.WriteZero;
+            rest = rest[n..];
+        }
+        return true;
+    }
+};
+
+fn preview(opts: cli.Options, library: pm.Library, input: *Audio, signal: i32) !void {
+    const stream: Stream = .{ .signal = signal };
+    // A reader that stops consuming must not block signal-driven shutdown.
+    const flags = try posix.fcntl(Stream.fd, posix.F.GETFL, 0);
+    _ = try posix.fcntl(Stream.fd, posix.F.SETFL, flags | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
+    defer _ = posix.fcntl(Stream.fd, posix.F.SETFL, flags) catch {};
+    if (!try stream.wait(0, 0)) return;
+
+    var renderer = try Headless.init(opts, library);
+    defer renderer.deinit();
+    const pixels = try alloc.alloc(u8, renderer.size.rgbaBytes());
+    defer alloc.free(pixels);
+    const row = try alloc.alloc(u8, @as(usize, @intCast(renderer.size.w)) * 4);
+    defer alloc.free(row);
+    var buf: [64]u8 = undefined;
+    const header = try std.fmt.bufPrint(&buf, "paperdrop-live/1 {d} {d} rgba8\n", .{ opts.width, opts.height });
+    if (!try stream.write(header)) return;
+
+    var timer = try std.time.Timer.start();
+    const period = std.time.ns_per_s / opts.fps;
+    var next: u64 = 0;
+    var now: u64 = 0;
+    var remaining = opts.frames;
+    while (true) {
+        while (true) {
+            now = timer.read();
+            const timeout_ms: i32 = @intCast((next -| now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
+            if (!try stream.wait(0, timeout_ms)) return;
+            if (now >= next) break;
+        }
+        try renderer.scene.draw(renderer.size, input.frame(opts.fps, now), now);
+        try gl.readRgba(renderer.size, pixels);
+        gl.flipRgba(renderer.size, pixels, row);
+        if (!try stream.write(pixels)) return;
+        if (remaining) |*frames| {
+            frames.* -= 1;
+            if (frames.* == 0) return;
+        }
+        // Cap output rate, but never try to catch up in bursts after backpressure.
+        next = now + period;
+    }
 }
 
 test {

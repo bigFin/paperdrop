@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const std = @import("std");
-pub const Blend = enum(i32) { mix, add, screen, multiply, difference, @"luma-key", wipe };
+pub const Blend = enum(i32) { mix, add, screen, multiply, difference, @"luma-key", wipe, @"radial-split", @"beat-crossfade", @"spiral-wipe" };
+pub const Mirror = enum(i32) { off, horizontal, vertical, quad };
 pub const Settings = struct {
     blend: Blend = .mix,
     weight: f32 = 0,
@@ -8,6 +9,8 @@ pub const Settings = struct {
     hue: f32 = 0,
     saturation: f32 = 1,
     brightness: f32 = 1,
+    bloom: f32 = 0,
+    mirror: Mirror = .off,
 };
 
 // Reference math for the corresponding GLSL kernels; runtime tests exercise the shaders.
@@ -18,9 +21,24 @@ fn blendChannel(mode: Blend, a: f32, b: f32, weight: f32) f32 {
         .screen => a + b - a * b,
         .multiply => a * b,
         .difference => @abs(a - b),
-        .@"luma-key", .wipe => unreachable,
+        .@"luma-key", .wipe, .@"radial-split", .@"beat-crossfade", .@"spiral-wipe" => unreachable,
     };
     return std.math.clamp(a + weight * (result - a), 0, 1);
+}
+
+test "compositor enum ordinals match the shader protocol and new effects are opt-in" {
+    inline for (std.meta.fields(Blend), 0..) |field, i| {
+        try std.testing.expectEqual(i, field.value);
+    }
+    try std.testing.expectEqual(@as(i32, 7), @intFromEnum(Blend.@"radial-split"));
+    try std.testing.expectEqual(@as(i32, 8), @intFromEnum(Blend.@"beat-crossfade"));
+    try std.testing.expectEqual(@as(i32, 9), @intFromEnum(Blend.@"spiral-wipe"));
+    try std.testing.expectEqual(@as(i32, 0), @intFromEnum(Mirror.off));
+    try std.testing.expectEqual(@as(i32, 1), @intFromEnum(Mirror.horizontal));
+    try std.testing.expectEqual(@as(i32, 2), @intFromEnum(Mirror.vertical));
+    try std.testing.expectEqual(@as(i32, 3), @intFromEnum(Mirror.quad));
+    try std.testing.expectEqual(Mirror.off, (Settings{}).mirror);
+    try std.testing.expectEqual(@as(f32, 0), (Settings{}).bloom);
 }
 
 fn fold(uv: [2]f32, aspect: f32, sectors: i32) [2]f32 {

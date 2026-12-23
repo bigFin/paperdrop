@@ -3,6 +3,7 @@ const std = @import("std");
 const Options = @import("cli.zig").Options;
 const pm = @import("projectm.zig");
 const effects = @import("effects.zig");
+const AudioFrame = @import("audio.zig").Frame;
 const c = @cImport({
     @cDefine("GL_GLEXT_PROTOTYPES", "1");
     @cInclude("GL/glcorearb.h");
@@ -12,7 +13,14 @@ const c = @cImport({
 });
 
 pub const Surface = c.EGLSurface;
-pub const Size = struct { w: i32, h: i32 };
+pub const Size = struct {
+    w: i32,
+    h: i32,
+
+    pub fn rgbaBytes(self: Size) usize {
+        return @as(usize, @intCast(self.w)) * @as(usize, @intCast(self.h)) * 4;
+    }
+};
 
 pub const Egl = struct {
     display: c.EGLDisplay,
@@ -203,7 +211,7 @@ fn attach(program: u32, kind: u32, source: [*:0]const u8) !void {
 }
 
 const Pipeline = struct {
-    const uniforms = .{ "deckA", "deckB", "dual", "mode", "weight", "sectors", "aspect", "hue", "saturation", "brightness" };
+    const uniforms = .{ "deckA", "deckB", "dual", "mode", "weight", "sectors", "aspect", "hue", "saturation", "brightness", "bloom", "mirror", "uAudioEnergy", "uTime", "pixelSize" };
     program: u32,
     vao: u32 = 0,
     loc: [uniforms.len]i32 = undefined,
@@ -239,7 +247,7 @@ const Pipeline = struct {
         c.glDeleteProgram(self.program);
     }
 
-    fn draw(self: Pipeline, size: Size, dual: bool, fx: effects.Settings) void {
+    fn draw(self: Pipeline, size: Size, dual: bool, fx: effects.Settings, energy: f32, now: u64) void {
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
         state(size);
         c.glUseProgram(self.program);
@@ -256,10 +264,17 @@ const Pipeline = struct {
         c.glUniform1i(self.loc[3], @intFromEnum(fx.blend));
         c.glUniform1f(self.loc[4], fx.weight);
         c.glUniform1i(self.loc[5], fx.sectors);
-        c.glUniform1f(self.loc[6], @as(f32, @floatFromInt(size.w)) / @as(f32, @floatFromInt(size.h)));
+        const w: f32 = @floatFromInt(size.w);
+        const h: f32 = @floatFromInt(size.h);
+        c.glUniform1f(self.loc[6], w / h);
         c.glUniform1f(self.loc[7], fx.hue);
         c.glUniform1f(self.loc[8], fx.saturation);
         c.glUniform1f(self.loc[9], fx.brightness);
+        c.glUniform1f(self.loc[10], fx.bloom);
+        c.glUniform1i(self.loc[11], @intFromEnum(fx.mirror));
+        c.glUniform1f(self.loc[12], energy);
+        c.glUniform1f(self.loc[13], @as(f32, @floatFromInt(now)) / std.time.ns_per_s);
+        c.glUniform2f(self.loc[14], 1 / w, 1 / h);
         c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
         c.glActiveTexture(c.GL_TEXTURE0);
     }
@@ -308,7 +323,7 @@ pub const Scene = struct {
         std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
     }
 
-    pub fn draw(self: *Scene, size: Size, pcm: []const f32, now: u64) !void {
+    pub fn draw(self: *Scene, size: Size, audio: AudioFrame, now: u64) !void {
         const first = self.size.w == 0;
         if (size.w != self.size.w or size.h != self.size.h) {
             try self.pipeline.a.resize(size);
@@ -321,10 +336,10 @@ pub const Scene = struct {
         }
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
         try self.cycle(now, first);
-        self.a.feed(self.b, pcm);
+        self.a.feed(self.b, audio.pcm);
         try self.pipeline.a.capture(self.a, size);
         if (self.b) |deck| try self.pipeline.b.capture(deck, size);
-        self.pipeline.draw(size, self.b != null, self.opts.fx);
+        self.pipeline.draw(size, self.b != null, self.opts.fx, audio.energy, now);
         const err = c.glGetError();
         if (err != c.GL_NO_ERROR) {
             std.log.err("OpenGL frame failed (0x{x})", .{err});
@@ -333,10 +348,8 @@ pub const Scene = struct {
     }
 };
 
-pub fn exportPng(path: [:0]const u8, size: Size) !void {
-    const alloc = std.heap.c_allocator;
-    const pixels = try alloc.alloc(u8, @as(usize, @intCast(size.w)) * @as(usize, @intCast(size.h)) * 4);
-    defer alloc.free(pixels);
+pub fn readRgba(size: Size, pixels: []u8) !void {
+    std.debug.assert(pixels.len == size.rgbaBytes());
     c.glBindFramebuffer(c.GL_READ_FRAMEBUFFER, 0);
     c.glBindBuffer(c.GL_PIXEL_PACK_BUFFER, 0);
     c.glPixelStorei(c.GL_PACK_ROW_LENGTH, 0);
@@ -345,6 +358,26 @@ pub fn exportPng(path: [:0]const u8, size: Size) !void {
     c.glPixelStorei(c.GL_PACK_ALIGNMENT, 1);
     c.glReadPixels(0, 0, size.w, size.h, c.GL_RGBA, c.GL_UNSIGNED_BYTE, pixels.ptr);
     if (c.glGetError() != c.GL_NO_ERROR) return error.ReadPixels;
+}
+
+pub fn flipRgba(size: Size, pixels: []u8, row: []u8) void {
+    const height: usize = @intCast(size.h);
+    const stride = row.len;
+    std.debug.assert(pixels.len == size.rgbaBytes() and stride == @as(usize, @intCast(size.w)) * 4);
+    for (0..height / 2) |i| {
+        const low = pixels[i * stride ..][0..stride];
+        const high = pixels[(height - 1 - i) * stride ..][0..stride];
+        @memcpy(row, low);
+        @memcpy(low, high);
+        @memcpy(high, row);
+    }
+}
+
+pub fn exportPng(path: [:0]const u8, size: Size) !void {
+    const alloc = std.heap.c_allocator;
+    const pixels = try alloc.alloc(u8, size.rgbaBytes());
+    defer alloc.free(pixels);
+    try readRgba(size, pixels);
     var image = std.mem.zeroes(c.png_image);
     defer c.png_image_free(&image);
     image.version = c.PNG_IMAGE_VERSION;
@@ -355,4 +388,11 @@ pub fn exportPng(path: [:0]const u8, size: Size) !void {
         std.log.err("write '{s}': {s}", .{ path, std.mem.sliceTo(&image.message, 0) });
         return error.WritePng;
     }
+}
+
+test "RGBA readback flip swaps rows without moving pixels or the middle row" {
+    var pixels = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var row: [4]u8 = undefined;
+    flipRgba(.{ .w = 1, .h = 3 }, &pixels, &row);
+    try std.testing.expectEqualSlices(u8, &.{ 9, 10, 11, 12, 5, 6, 7, 8, 1, 2, 3, 4 }, &pixels);
 }

@@ -19,6 +19,27 @@ pub const Chunks = struct {
     }
 };
 
+pub const Frame = struct { pcm: []const f32, energy: f32 };
+
+const Envelope = struct {
+    value: f32 = 0,
+    last: ?u64 = null,
+
+    fn update(self: *Envelope, pcm: []const f32, now: u64, fps: u32) f32 {
+        var squares: f32 = 0;
+        for (pcm) |sample| squares += sample * sample;
+        // Normalize RMS so ordinary music levels can drive the whole effect.
+        const target = if (pcm.len == 0) 0 else @min(1, 3.5 * @sqrt(squares / @as(f32, @floatFromInt(pcm.len))));
+        const dt = now -| (self.last orelse now);
+        self.last = now;
+        const seconds = @as(f32, @floatFromInt(if (dt == 0) std.time.ns_per_s / fps else dt)) / std.time.ns_per_s;
+        const tau: f32 = if (target > self.value) 0.035 else 0.13;
+        self.value += (target - self.value) * (1 - @exp(-seconds / tau));
+        if (self.value < 0.001) self.value = 0;
+        return self.value;
+    }
+};
+
 pub const Input = struct {
     child: ?helper.Child = null,
     clear_pending: bool = false,
@@ -28,6 +49,7 @@ pub const Input = struct {
     pcm: [max_frames * 2]f32 = undefined,
     carry: [4]u8 = undefined,
     carry_len: usize = 0,
+    envelope: Envelope = .{},
 
     pub fn start(self: *Input, source: Source, signal: posix.fd_t) !void {
         self.child = startCapture(source, signal) catch |err| {
@@ -80,8 +102,7 @@ pub const Input = struct {
             const count = self.remainder / fps;
             self.remainder %= fps;
             for (0..count) |i| {
-                const frame = beatFrame(self.sample);
-                self.pcm[2 * i ..][0..2].* = frame;
+                self.pcm[2 * i ..][0..2].* = beatFrame(self.sample);
                 self.sample += 1;
             }
             return self.pcm[0 .. 2 * count];
@@ -112,6 +133,12 @@ pub const Input = struct {
             }
         }
         return self.pcm[0..out];
+    }
+
+    pub fn frame(self: *Input, fps: u32, now: u64) Frame {
+        const pcm = self.read(fps);
+        if (!self.beat and self.child == null) self.envelope = .{};
+        return .{ .pcm = pcm, .energy = self.envelope.update(pcm, now, fps) };
     }
 };
 
@@ -208,4 +235,24 @@ test "desktop pins a sink serial and never resolves an input source as a fallbac
     try std.testing.expectEqualStrings("782", target.serial);
     try std.testing.expectError(error.NotAnAudioSink, inspectTarget("  * media.class = \"Audio/Source\"\n  * object.serial = \"2\"\n", .desktop));
     try std.testing.expectError(error.NoTargetSerial, inspectTarget("  * media.class = \"Audio/Sink\"\n", .desktop));
+}
+
+test "PCM energy attacks, releases to exact silence, and is driven by the test beat" {
+    var env: Envelope = .{};
+    const first = env.update(&.{ 1, -1 }, 0, 60);
+    try std.testing.expect(first > 0 and first < 1);
+    const second = env.update(&.{ 1, -1 }, 16 * std.time.ns_per_ms, 60);
+    try std.testing.expect(second > first and second <= 1);
+    const decay = env.update(&.{ 0, 0 }, 32 * std.time.ns_per_ms, 60);
+    try std.testing.expect(decay < second and decay > 0);
+    try std.testing.expectEqual(@as(f32, 0), env.update(&.{}, 2 * std.time.ns_per_s, 60));
+
+    var silent: Input = .{};
+    try std.testing.expectEqual(@as(f32, 0), silent.frame(24, 0).energy);
+    var beat: Input = .{ .beat = true };
+    const kick = beat.frame(24, 0).energy;
+    try std.testing.expect(kick > 0.1 and kick <= 1);
+    var min_energy = kick;
+    for (1..12) |i| min_energy = @min(min_energy, beat.frame(24, i * std.time.ns_per_s / 24).energy);
+    try std.testing.expect(min_energy < kick * 0.6);
 }

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Run with dbus-run-session; writes logs, PNGs, and the process trace to evidence/."""
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ evidence.mkdir(parents=True, exist_ok=False)
 presets = sorted(Path("presets").glob("*.milk"))
 assert len(presets) == 12, presets
 width, height = 640, 360
+blend_modes = ("mix", "add", "screen", "multiply", "difference", "luma-key", "wipe",
+               "radial-split", "beat-crossfade", "spiral-wipe")
 
 
 def interrupt(*_):
@@ -40,9 +43,9 @@ def process(args, **kwargs):
                 raise
 
 
-def call(args, *, check=True, **kwargs):
+def call(args, *, check=True, timeout=30, **kwargs):
     print("+", *args, flush=True)
-    return sp.run(args, check=check, timeout=30, **kwargs)
+    return sp.run(args, check=check, timeout=timeout, **kwargs)
 
 
 def rgb(path):
@@ -51,12 +54,16 @@ def rgb(path):
     return data
 
 
+def variance(data, channels):
+    return sum(statistics.pvariance(data[c::channels]) for c in range(3)) / 3
+
+
 def metric(path, *, blank=False, min_variance=5, min_lit=100):
     data = rgb(path)
-    variance = sum(statistics.pvariance(data[c::3]) for c in range(3)) / 3
+    spread = variance(data, 3)
     lit = sum(any(data[i:i+3]) for i in range(0, len(data), 3))
-    print(f"{path.stem}: variance={variance:.2f} lit_pixels={lit}/{width*height}", flush=True)
-    assert (variance == 0 and lit == 0) if blank else (variance >= min_variance and lit >= min_lit), path
+    print(f"{path.stem}: variance={spread:.2f} lit_pixels={lit}/{width*height}", flush=True)
+    assert (spread == 0 and lit == 0) if blank else (spread >= min_variance and lit >= min_lit), path
     return data
 
 
@@ -113,28 +120,56 @@ def output(name, action):
     assert all(result["success"] for result in json.loads(reply)), reply
 
 
+def shader_preset(root, name, expression):
+    preset = root / (name + ".milk")
+    prefix = presets[0].read_text().split("comp_1=", 1)[0]
+    preset.write_text(prefix + f"comp_1=`shader_body\ncomp_2=`{{\ncomp_3=`ret = {expression};\ncomp_4=`}}\n")
+    return preset
+
+
+def assert_no_runtime_activity(path, *, no_egl=False):
+    trace = path.read_text()
+    forbidden = ("pw-record", "wpctl", "/pipewire-", "sun_path=\"wayland", "/wayland-")
+    if no_egl:
+        forbidden += ("no-egl.json", "egl_vendor.d", "libEGL_mesa", "/dev/dri/")
+    for term in forbidden:
+        assert term not in trace, (term, path)
+
+
+def offscreen_env():
+    return {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY")}
+
+
+def check_external_fifo(root):
+    fifo = root / "writerless.milk"
+    os.mkfifo(fifo)
+    env = dict(offscreen_env(), __EGL_VENDOR_LIBRARY_FILENAMES=str(root / "no-egl.json"))
+    for flag in ("--preset", "--deck-b"):
+        start = time.monotonic()
+        result = call([binary, "--preview-live", "--frames", "1", flag, fifo],
+                      cwd=root, env=env, capture_output=True, check=False, timeout=2)
+        assert result.returncode == 1 and result.stderr == b"error: NotRegularFile\n" and not result.stdout, result
+        print(f"writerless FIFO {flag}: NotRegularFile in {time.monotonic() - start:.3f}s", flush=True)
+
+
 def check_blend_math(root):
     # Constant shader outputs isolate the compositor from timing and PCM variation.
     # Use distinct, non-neutral palettes so swapping a texture or mode is observable.
-    def swatch(name, color):
-        preset = root / (name + ".milk")
-        prefix = presets[0].read_text().split("comp_1=", 1)[0]
-        preset.write_text(prefix + f"comp_1=`shader_body\ncomp_2=`{{\ncomp_3=`ret = float3{color};\ncomp_4=`}}\n")
-        return preset
-
-    a = swatch("swatch-a", (0.2, 0.4, 0.6))
-    b = swatch("swatch-b", (0.8, 0.3, 0.1))
+    a = shader_preset(root, "swatch-a", "float3(0.2, 0.4, 0.6)")
+    b = shader_preset(root, "swatch-b", "float3(0.8, 0.3, 0.1)")
     # Expected at weight 0.5. Rounding into and out of textures may shift by 1.
     expected = {"mix": (128, 89, 89), "add": (153, 140, 166), "screen": (133, 125, 158),
                 "multiply": (46, 66, 84), "difference": (102, 64, 140)}
-    for mode in (*expected, "luma-key", "wipe"):
+    for mode in (*expected, "luma-key", "wipe", "radial-split", "beat-crossfade"):
         path = evidence / f"swatch-{mode}.png"
+        weight = "0.65" if mode == "radial-split" else "0.5"
         call([binary, "--preset", a, "--deck-b", b, "--blend-mode", mode,
+              "--blend-weight", weight,
               "--width", str(width), "--height", str(height), "--frames", "1", "--export-still-png", path])
         data = rgb(path)
 
-        def pixel(x):
-            index = (height // 2 * width + x) * 3
+        def pixel(x, y=height // 2):
+            index = (y * width + x) * 3
             return data[index:index+3]
 
         def matches(actual, target):
@@ -143,11 +178,182 @@ def check_blend_math(root):
         if mode == "wipe":
             assert matches(pixel(width // 4), (204, 77, 26)), (mode, list(pixel(width // 4)))
             assert matches(pixel(3 * width // 4), (51, 102, 153)), (mode, list(pixel(3 * width // 4)))
+        elif mode == "radial-split":
+            # Radius in screen units is 0.35 * hypot(width,height)/2. The same
+            # physical offset across both axes must select the same deck.
+            for offset, target in ((120, (51, 102, 153)), (140, (204, 77, 26))):
+                assert matches(pixel(width // 2 + offset), target), (mode, offset)
+                assert matches(pixel(width // 2, height // 2 + offset), target), (mode, offset)
+            assert 80 < pixel(width // 2 + 128)[0] < 180, mode
         else:
             # B's luma is about 0.39; smoothstep(0.2, 0.8) yields ~0.24.
-            target = expected.get(mode, (69, 99, 138))
+            target = expected["mix"] if mode == "beat-crossfade" else expected.get(mode, (69, 99, 138))
             assert matches(pixel(width // 2), target), (mode, list(pixel(width // 2)), target)
         print(mode, "RGB probes:", list(pixel(width // 4)), list(pixel(3 * width // 4)), flush=True)
+    return a, b
+
+
+def check_post_fx(root):
+    fixture = shader_preset(root, "asymmetric", "float3(uv.x, uv.y, 0.2 + 0.5 * uv.x * uv.y)")
+    base = render("mirror-off", "--preset", fixture, "--mirror", "off", test_beat=False)
+    images = []
+    for mode, horizontal, vertical in (("horizontal", True, False), ("vertical", False, True), ("quad", True, True)):
+        data = render(f"mirror-{mode}", "--preset", fixture, "--mirror", mode, test_beat=False)
+        rows = [data[i:i+width*3] for i in range(0, len(data), width*3)]
+        hflip = b"".join(row[i:i+3] for row in rows for i in range(width*3-3, -1, -3))
+        vflip = b"".join(reversed(rows))
+        hm, vm = difference(data, hflip), difference(data, vflip)
+        assert (hm < 0.5 if horizontal else hm > 5) and (vm < 0.5 if vertical else vm > 5), (mode, hm, vm)
+        assert difference(data, base) > 5, mode
+        images.append(data)
+        print(f"mirror {mode}: horizontal MAE={hm:.3f} vertical MAE={vm:.3f}", flush=True)
+    assert len({hashlib.sha256(data).digest() for data in [base, *images]}) == 4
+
+    # A fixed sub-white stripe lets us check visible light outside the bright
+    # edge, exact equality far from it, and lack of new clipped channels.
+    stripe = shader_preset(root, "bright-stripe", "abs(uv.x - 0.5) < 0.07 ? float3(0.98, 0.86, 0.70) : float3(0.03, 0.03, 0.03)")
+    plain = render("bloom-0", "--preset", stripe, test_beat=False)
+    for amount in ("0.5", "0.8", "1"):
+        glow = render(f"bloom-{amount}", "--preset", stripe, "--bloom", amount, test_beat=False)
+        edge = (height // 2 * width + int(width * 0.57) + 2) * 3
+        lift = max(y-x for x, y in zip(plain[edge:edge+3], glow[edge:edge+3], strict=True))
+        assert lift >= 12 and glow[:3] == plain[:3] and glow.count(255) == plain.count(255) == 0, (amount, lift)
+        print(f"bloom {amount}: glow outside stripe +{lift}/255, 0 clipped RGB channels", flush=True)
+
+    # Six taps land in white around the center row, and the two horizontal
+    # taps remain below the bright threshold. The halo is therefore constant
+    # across the ramp; strong bloom must not reverse its brightness order.
+    gradient = shader_preset(root, "dark-gradient",
+                             "abs(uv.y - 0.5) < 0.0035 ? float3(0.02, 0.02, 0.02) + 0.25 * uv.x : float3(1.0, 1.0, 1.0)")
+    dry = render("bloom-ramp-0", "--preset", gradient, test_beat=False)
+    wet = render("bloom-ramp-1", "--preset", gradient, "--bloom", "1", test_beat=False)
+    start = (height // 2 * width + 16) * 3
+    end = start + (width - 32) * 3
+    for channel in range(3):
+        ramp = dry[start+channel:end:3]
+        lit = wet[start+channel:end:3]
+        assert ramp[-1] - ramp[0] >= 50 and all(a <= b for a, b in zip(ramp, ramp[1:])), ramp
+        assert lit[-1] > lit[0] and all(a <= b for a, b in zip(lit, lit[1:])), (channel, min(lit), max(lit))
+        assert min(lit) >= 100 and max(lit) < 255, (channel, min(lit), max(lit))
+    print(f"bloom ramp: {len(lit)} samples per channel, {ramp[0]}→{ramp[-1]} dry, {lit[0]}→{lit[-1]} wet, 0 inversions", flush=True)
+    return fixture
+
+
+def check_mashup_export(root):
+    env = dict(offscreen_env(), __EGL_VENDOR_LIBRARY_FILENAMES=str(root / "no-egl.json"))
+    dest = evidence / "exported-seed-42.milk"
+    trace = evidence / "mashup-export.trace"
+
+    def export(path, *source, check=True, traced=False):
+        cmd = [binary, "--export-mashup", path, *source]
+        if traced:
+            cmd = ["strace", "-f", "-e", "trace=execve,execveat,connect,openat", "-o", trace, *cmd]
+        return call(cmd, cwd=root, env=env, capture_output=True, check=check)
+
+    seed = ("--mashup-seed", "42")
+    first = export(dest, *seed, traced=True)
+    assert not first.stdout and b"info: mashup: " in first.stderr, first
+    assert_no_runtime_activity(trace, no_egl=True)
+    data = dest.read_bytes()
+    assert data.startswith(b"MILKDROP_PRESET_VERSION=201\n") and b"\n[preset00]\n" in data and b"\0" not in data
+    dest.write_bytes(b"previous file\n")
+    with dest.open("rb") as old:
+        export(dest, *seed)
+        assert old.read() == b"previous file\n" and dest.read_bytes() == data
+    digest = hashlib.sha256(data).hexdigest()
+    print(f"mashup export: {len(data)} bytes, SHA256={digest}, no EGL, Wayland or PipeWire activity", flush=True)
+    sources = first.stderr.decode().strip().removeprefix("info: mashup: ").split(", ")
+    explicit = root / "explicit.milk"
+    export(explicit, "--mashup", ",".join(str((Path("presets") / name).resolve()) for name in sources))
+    assert explicit.read_bytes() == data
+    directory = root / "directory.milk"
+    export(directory, "--mashup-dir", Path("presets").resolve(), *seed)
+    assert directory.read_bytes() == data
+
+    fifo, symlink, subdir = (root / (name + ".milk") for name in ("fifo", "symlink", "subdir"))
+    os.mkfifo(fifo)
+    symlink.symlink_to(dest)
+    subdir.mkdir()
+    before = list(sorted(root.iterdir()))
+    for bad in (fifo, symlink, subdir):
+        rejected = export(bad, *seed, check=False)
+        assert rejected.returncode == 1 and b"NotRegularFile" in rejected.stderr, rejected
+    for bad_source in (root / "does-not-exist.milk", fifo):
+        failure = export(dest, "--mashup", ",".join([str(bad_source)] * 4), check=False)
+        assert failure.returncode == 1 and dest.read_bytes() == data
+    assert list(sorted(root.iterdir())) == before and fifo.is_fifo() and symlink.is_symlink() and subdir.is_dir()
+    render("exported-mashup-reloaded", "--preset", dest, env=offscreen_env(), min_variance=50, min_lit=2000)
+    print("all 3 mashup source forms matched byte for byte; reloaded with 0 preset_switch_failed callbacks", flush=True)
+
+
+def check_live_preview(root, swatches, fixture):
+    preview = [binary, "--preview-live"]
+    header = b"paperdrop-live/1 384 216 rgba8\n"
+    env = offscreen_env()
+    stream_size = 384 * 216 * 4
+
+    def decode(result, expected, count, size):
+        assert result.returncode == 0 and b"preset_switch_failed" not in result.stderr, result
+        actual, sep, raw = result.stdout.partition(b"\n")
+        assert actual + sep == expected and len(raw) == count * size, (actual, len(raw))
+        frames = [raw[i:i+size] for i in range(0, len(raw), size)]
+        assert all(frame[3::4] == b"\xff" * (size // 4) for frame in frames)
+        return frames
+
+    trace = evidence / "preview-live.trace"
+    beat = [*preview, "--bundled-preset", "10-aurora-warp.milk", "--deck-b-bundled", "07-kaleido-lotus.milk",
+            "--blend-mode", "beat-crossfade", "--bloom", "0.6", "--test-beat", "--frames", "6"]
+    result = call(["strace", "-f", "-e", "trace=execve,execveat,connect", "-o", trace, *beat],
+                  cwd=root, env=env, capture_output=True)
+    (evidence / "preview-live.log").write_bytes(result.stderr)
+    frames = decode(result, header, 6, stream_size)
+    hashes = [hashlib.sha256(frame).hexdigest() for frame in frames]
+    spreads = [variance(frame, 4) for frame in frames]
+    assert len(set(hashes)) == 6 and min(spreads) > 50, (hashes, spreads)
+    assert_no_runtime_activity(trace)
+    print(f"preview header: {header!r}; 6 x {stream_size} bytes; RGB variances {', '.join(f'{s:.2f}' for s in spreads)}", flush=True)
+    print(f"preview distinct SHA256: {', '.join(hashes)}; no Wayland or PipeWire activity", flush=True)
+
+    opts = ["--preset", fixture, "--width", str(width), "--height", str(height), "--frames", "1"]
+    still = evidence / "orientation.png"
+    call([binary, *opts, "--export-still-png", still], env=env)
+    frame, = decode(call([*preview, *opts], env=env, capture_output=True),
+                    f"paperdrop-live/1 {width} {height} rgba8\n".encode(), 1, width*height*4)
+    image = call(["magick", still, "-depth", "8", "rgba:-"], stdout=sp.PIPE).stdout
+    assert frame == image and frame[:width*4] != frame[-width*4:]
+    print("preview RGBA matches PNG byte for byte on an asymmetric image", flush=True)
+
+    a, b = swatches
+    small = b"paperdrop-live/1 96 64 rgba8\n"
+    dual = [*preview, "--preset", a, "--deck-b", b, "--frames", "6", "--width", "96", "--height", "64"]
+    for mode, args, unique in (("spiral-wipe", [], 6), ("beat-crossfade", [], 1), ("beat-crossfade", ["--test-beat"], 6)):
+        result = call([*dual, "--blend-mode", mode, *args], env=env, capture_output=True)
+        assert len(set(decode(result, small, 6, 96*64*4))) == unique, (mode, args)
+    print("solid-deck controls: animated spiral, fixed silent crossfade, changing beat crossfade", flush=True)
+
+    mashup = [*preview, "--mashup-seed", "42", "--kaleidoscope", "4", "--mirror", "quad",
+              "--hue-shift", "45", "--bloom", "0.8", "--fps", "5", "--frames", "3"]
+    with process(mashup, cwd=root, env=env, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0) as p:
+        assert select.select([p.stdout], [], [], 12)[0] and p.stdout.readline() == header
+        ready = time.monotonic()
+        raw, stderr = p.communicate(timeout=12)
+        elapsed = time.monotonic() - ready
+        assert elapsed >= 0.37, elapsed  # Two 200 ms frame intervals after frame one.
+        frames = decode(sp.CompletedProcess(mashup, p.returncode, header + raw, stderr), header, 3, stream_size)
+        assert min(variance(frame, 4) for frame in frames) > 50
+        print(f"preview mashup with mirror, kaleidoscope, bloom and color grade: 3 frames at 5 fps in {elapsed:.3f}s", flush=True)
+
+    for stop in (None, signal.SIGPIPE, signal.SIGINT, signal.SIGTERM):
+        with process(preview, cwd=root, env=env, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0) as p:
+            assert select.select([p.stdout], [], [], 12)[0] and p.stdout.readline() == header
+            # Wait for pixel data, then leave the pipe unread so it backs up.
+            assert select.select([p.stdout], [], [], 12)[0]
+            if stop is None:
+                p.stdout.close()
+            else:
+                p.send_signal(stop)
+            assert p.wait(timeout=5) == 0, (stop, p.stderr.read())
+    print("preview exit 0 on reader EOF, SIGPIPE, SIGINT, and SIGTERM with stdout backpressured", flush=True)
 
 
 def check_mashup_compatibility(root):
@@ -275,7 +481,9 @@ def mashup_sources(name):
 def exercise(root, linked_dir):
     check_helpers(root, evidence, client)
     check_runtime_faults()
-    check_blend_math(root)
+    swatches = check_blend_math(root)
+    fixture = check_post_fx(root)
+    check_live_preview(root, swatches, fixture)
     check_mashup_compatibility(root)
     render("external-preset-dir-symlink", "--preset-dir", linked_dir, test_beat=False)
     render("external-mashup-dir-symlink", "--mashup-dir", linked_dir, "--mashup-seed", "42")
@@ -314,6 +522,14 @@ def exercise(root, linked_dir):
         assert mae > 3
     for mode in ("mix", "add", "multiply", "difference", "luma-key", "wipe"):
         render("dual-" + mode, "--preset", presets[0], "--deck-b", presets[1], "--blend-mode", mode)
+    blend_images = {"screen": bundled_dual}
+    for mode in blend_modes:
+        if mode != "screen":
+            blend_images[mode] = render("bundled-dual-" + mode, "--bundled-preset", "10-aurora-warp.milk",
+                                        "--deck-b-bundled", "07-kaleido-lotus.milk", "--blend-mode", mode,
+                                        cwd=root, min_variance=50, min_lit=2000)
+    assert len({hashlib.sha256(data).digest() for data in blend_images.values()}) == len(blend_modes) == 10
+    print("10 blend modes produced 10 distinct nonblank images with zero preset_switch_failed callbacks", flush=True)
     render("black-grade", "--preset", presets[0], "--brightness", "0", blank=True)
     render("mashup", "--mashup", ",".join(map(str, (presets[0], presets[1], presets[2], presets[5]))))
     render("seeded-mashup-dir", "--mashup-dir", "presets", "--mashup-seed", "42")
@@ -382,6 +598,8 @@ with tempfile.TemporaryDirectory(prefix="pd-", dir=os.getenv("PAPERDROP_TEST_TMP
                       GIO_USE_VFS="local",
                       LIBGL_ALWAYS_SOFTWARE="1")
     linked_dir = check_bundled_catalog(root)
+    check_external_fifo(root)
+    check_mashup_export(root)
     config = root / "sway.conf"
     config.write_text(f"xwayland disable\noutput * mode {width}x{height}\n")
     with (evidence / "sway.log").open("wb") as log:
