@@ -25,13 +25,14 @@ pub const Library = struct {
     deck_b: ?[:0]const u8 = null,
     deck_b_kind: PathKind = .external,
     catalog: ?Catalog = null,
+    playlist: bool = false,
 
     // The caller owns the catalog handle and arena. Scenes borrow both.
     pub fn load(a: std.mem.Allocator, opts: cli.Options) !Library {
         var lib: Library = .{};
         errdefer lib.deinit();
         const needs_bundled_a = opts.preset == null and opts.preset_dir == null and opts.mashup == null and opts.mashup_dir == null;
-        if (needs_bundled_a or opts.deck_b_bundled != null) lib.catalog = try bundled(a);
+        if (needs_bundled_a or opts.deck_b_bundled != null or (opts.live_control and opts.mashup_dir == null)) lib.catalog = try bundled(a);
         const bundled_names = if (lib.catalog) |catalog| catalog.names else &.{};
         if (needs_bundled_a) lib.paths_kind = .bundled;
         if (opts.deck_b) |path| lib.deck_b = try checkedPath(a, path);
@@ -44,35 +45,22 @@ pub const Library = struct {
             paths[0] = if (opts.preset) |path| try checkedPath(a, path) else try selectBundled(bundled_names, opts.bundled_preset.?);
             lib.paths = paths;
         } else if (opts.mashup != null or opts.mashup_dir != null or opts.mashup_seed != null) {
-            var paths: [4][]const u8 = undefined;
-            if (opts.mashup) |given| {
-                paths = given;
-            } else {
-                const files = if (opts.mashup_dir) |dir| try scanExternal(a, dir) else bundled_names;
-                var prng = std.Random.DefaultPrng.init(opts.mashup_seed orelse std.crypto.random.int(u64));
-                for (&paths) |*path| path.* = files[prng.random().uintLessThan(usize, files.len)];
-            }
-            var source: [4]dna.LoadedPreset = undefined;
-            for (paths, 0..) |path, i| {
-                try checkExtension(path);
-                source[i] = loadMashupSource(a, path, lib.bundledDir(lib.paths_kind)) catch |err| {
-                    std.log.err("cannot read mashup source '{s}': {s}", .{ path, @errorName(err) });
-                    return err;
-                };
-            }
-            const merged = try dna.splice(a, .{
-                .motion = &source[0].dna,
-                .overlays = &source[1].dna,
-                .warp = &source[2].dna,
-                .comp = &source[3].dna,
-            });
-            if (std.mem.indexOfScalar(u8, merged, 0) != null) return error.InvalidPresetData;
-            lib.splice = try a.dupeZ(u8, merged);
-            std.log.info("mashup: {s}, {s}, {s}, {s}", .{ paths[0], paths[1], paths[2], paths[3] });
+            lib.splice = if (opts.mashup) |paths| try buildSplice(a, paths, null) else try lib.roll(a, opts.mashup_dir, opts.mashup_seed orelse std.crypto.random.int(u64));
         } else {
             lib.paths = if (opts.preset_dir) |dir| try scanExternal(a, dir) else bundled_names;
+            lib.playlist = true;
         }
         return lib;
+    }
+
+    pub fn roll(self: Library, a: std.mem.Allocator, dir: ?[]const u8, seed: u64) ![:0]const u8 {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const files = if (dir) |path| try scanExternal(scratch.allocator(), path) else self.catalog.?.names;
+        var prng = std.Random.DefaultPrng.init(seed);
+        var paths: [4][]const u8 = undefined;
+        for (&paths) |*path| path.* = files[prng.random().uintLessThan(usize, files.len)];
+        return buildSplice(a, paths, if (dir == null) self.catalog.?.dir else null);
     }
 
     pub fn bundledDir(self: Library, kind: PathKind) ?std.fs.Dir {
@@ -83,6 +71,30 @@ pub const Library = struct {
         if (self.catalog) |catalog| catalog.close();
     }
 };
+
+fn buildSplice(a: std.mem.Allocator, paths: [4][]const u8, dir: ?std.fs.Dir) ![:0]const u8 {
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var source: [4]dna.LoadedPreset = undefined;
+    for (paths, 0..) |path, i| {
+        try checkExtension(path);
+        source[i] = loadMashupSource(tmp, path, dir) catch |err| {
+            std.log.err("cannot read mashup source '{s}': {s}", .{ path, @errorName(err) });
+            return err;
+        };
+    }
+    const merged = try dna.splice(tmp, .{
+        .motion = &source[0].dna,
+        .overlays = &source[1].dna,
+        .warp = &source[2].dna,
+        .comp = &source[3].dna,
+    });
+    if (std.mem.indexOfScalar(u8, merged, 0) != null) return error.InvalidPresetData;
+    const data = try a.dupeZ(u8, merged);
+    std.log.info("mashup: {s}, {s}, {s}, {s}", .{ paths[0], paths[1], paths[2], paths[3] });
+    return data;
+}
 
 fn loadMashupSource(a: std.mem.Allocator, path: []const u8, bundled_dir: ?std.fs.Dir) !dna.LoadedPreset {
     const dir = bundled_dir orelse return dna.loadFile(a, path);
@@ -213,7 +225,7 @@ pub const Deck = struct {
         // App-owned cycling gives each output the same order; libprojectM must not request a switch.
         c.projectm_set_preset_locked(deck.handle, true);
         c.projectm_set_fps(deck.handle, @intCast(opts.fps));
-        c.projectm_set_beat_sensitivity(deck.handle, opts.beat_sensitivity);
+        deck.setBeat(opts.beat_sensitivity);
         return deck;
     }
 
@@ -226,33 +238,41 @@ pub const Deck = struct {
         });
     }
 
-    pub fn loadPath(self: *Deck, path: [:0]const u8, bundled_dir: ?std.fs.Dir) !void {
+    pub fn setBeat(self: *Deck, beat: f32) void {
+        c.projectm_set_beat_sensitivity(self.handle, beat);
+    }
+
+    pub fn loadPath(self: *Deck, path: [:0]const u8, bundled_dir: ?std.fs.Dir, smooth: bool) !void {
         if (bundled_dir) |dir| {
-            self.loadBundledPath(dir, path) catch |err| {
+            self.loadBundledPath(dir, path, smooth) catch |err| {
                 if (err != error.PresetSwitchFailed) std.log.err("cannot load bundled preset '{s}': {s}", .{ path, @errorName(err) });
                 return err;
             };
             return;
         }
         const before = self.failures;
+        const previous = self.current;
         self.current = path;
-        c.projectm_load_preset_file(self.handle, path.ptr, false);
+        errdefer self.current = previous;
+        c.projectm_load_preset_file(self.handle, path.ptr, smooth);
         try self.finishLoad(before);
     }
 
-    fn loadBundledPath(self: *Deck, dir: std.fs.Dir, path: [:0]const u8) !void {
+    fn loadBundledPath(self: *Deck, dir: std.fs.Dir, path: [:0]const u8, smooth: bool) !void {
         const file = try openBundled(dir, path);
         defer file.close();
         const data = try file.readToEndAllocOptions(alloc, dna.max_preset_bytes, null, .of(u8), 0);
         defer alloc.free(data);
         if (std.mem.indexOfScalar(u8, data, 0) != null) return error.InvalidPresetData;
-        try self.loadData(path, data);
+        try self.loadData(path, data, smooth);
     }
 
-    pub fn loadData(self: *Deck, name: []const u8, data: [:0]const u8) !void {
+    pub fn loadData(self: *Deck, name: []const u8, data: [:0]const u8, smooth: bool) !void {
         const before = self.failures;
+        const previous = self.current;
         self.current = name;
-        c.projectm_load_preset_data(self.handle, data.ptr, false);
+        errdefer self.current = previous;
+        c.projectm_load_preset_data(self.handle, data.ptr, smooth);
         try self.finishLoad(before);
     }
 

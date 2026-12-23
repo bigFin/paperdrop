@@ -1,0 +1,83 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: drifting jellyfish illuminate a deep tidal basin.
+
+[preset00]
+preset_name=13-bioluminescent-abyss
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.964
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=0
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.72
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.7
+fWarpScale=1.4
+fZoomExponent=1.0
+zoom=0.997
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.11
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=384
+wavecode_0_bAdditive=1
+wavecode_0_scaling=0.55
+wavecode_0_smoothing=0.78
+wavecode_0_r=0.18
+wavecode_0_g=0.91
+wavecode_0_b=0.88
+wavecode_0_a=0.30
+shapecode_0_enabled=1
+shapecode_0_sides=36
+shapecode_0_additive=1
+shapecode_0_num_inst=1
+shapecode_0_rad=0.10
+shapecode_0_r=0.39
+shapecode_0_g=0.18
+shapecode_0_b=0.92
+shapecode_0_a=0.28
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.13 + 0.20*min(treb_att,2);
+wave_0_per_point1=t = sample*3.141593; x = 0.5 + 0.07*sin(time*0.45) + (0.16 + 0.05*value1)*cos(t); y = 0.61 + (0.09 + 0.06*value2)*sin(t);
+shape_0_per_frame1=x = 0.5 + 0.07*sin(time*0.45); y = 0.62 + 0.04*cos(time*0.57); rad = 0.08 + 0.025*min(bass_att,2); a = 0.18 + 0.1*min(mid_att,2);
+per_frame_1=zoom = 0.997 + 0.008*min(bass_att,2);
+per_frame_2=dy = -0.002 + 0.003*cos(time*0.31);
+per_pixel_1=rot = 0.006*sin(y*10 + time*0.3);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 current = float2(sin(uv.y*13.0-time*0.9), cos(uv.x*10.0+time*0.63));
+warp_4=`  ret = GetMain(uv + current*0.005 + float2(0.0, -0.006-0.005*saturate(bass_att)));
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv-0.5)*float2(1.0,-1.0)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.7;
+comp_5=`  float pulse = saturate(0.65*bass_att);
+comp_6=`  float2 j = p - float2(0.17*sin(t*0.49), 0.13+0.055*cos(t));
+comp_7=`  float dome = length(j*float2(1.0,1.9+0.28*sin(t*1.8)+0.24*pulse));
+comp_8=`  float bells = (exp(-74.0*abs(dome-0.22)) + 0.28*exp(-21.0*dome))*smoothstep(-0.05,0.015,j.y);
+comp_9=`  float s = saturate(-j.y*1.9);
+comp_10=`  float drift = j.x + (0.015+0.08*s)*sin(12.5*j.y+t*1.2+8.0*j.x);
+comp_11=`  float strings = pow(0.5+0.5*cos(115.0*drift/(1.0+1.3*s)),18.0)*exp(-36.0*drift*drift);
+comp_12=`  strings *= smoothstep(0.0,0.04,-j.y)*(1.0-smoothstep(0.26,0.68,-j.y))*(0.48+0.52*cos(11.0*s-t)*cos(11.0*s-t));
+comp_13=`  float a = sin(31.0*p.x+11.0*p.y+2.3*sin(p.y*6.0+t));
+comp_14=`  float b = cos(18.0*p.x-37.0*p.y+2.5*cos(p.x*5.0-t*0.8));
+comp_15=`  float caustic = exp(-10.0*abs(a+b))*exp(-1.4*length(p));
+comp_16=`  float3 teal = float3(0.045,0.84,0.72);
+comp_17=`  float3 violet = float3(0.48,0.14,0.87);
+comp_18=`  float3 col = float3(0.016,0.030,0.081) + teal*caustic*0.30;
+comp_19=`  col += lerp(teal,violet,saturate(s*1.5))*strings*(0.79+0.24*pulse) + teal*bells*0.93;
+comp_20=`  ret = col + GetMain(uv)*(0.23+0.10*pulse);
+comp_21=`}

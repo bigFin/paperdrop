@@ -211,7 +211,7 @@ fn attach(program: u32, kind: u32, source: [*:0]const u8) !void {
 }
 
 const Pipeline = struct {
-    const uniforms = .{ "deckA", "deckB", "dual", "mode", "weight", "sectors", "aspect", "hue", "saturation", "brightness", "bloom", "mirror", "uAudioEnergy", "uTime", "pixelSize" };
+    const uniforms = .{ "deckA", "deckB", "dual", "mode", "weight", "sectors", "aspect", "hue", "saturation", "brightness", "bloom", "mirror", "uAudioEnergy", "uTime", "pixelSize", "uVignette", "uChromatic" };
     program: u32,
     vao: u32 = 0,
     loc: [uniforms.len]i32 = undefined,
@@ -275,10 +275,14 @@ const Pipeline = struct {
         c.glUniform1f(self.loc[12], energy);
         c.glUniform1f(self.loc[13], @as(f32, @floatFromInt(now)) / std.time.ns_per_s);
         c.glUniform2f(self.loc[14], 1 / w, 1 / h);
+        c.glUniform1f(self.loc[15], fx.vignette);
+        c.glUniform1f(self.loc[16], fx.chromatic);
         c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
         c.glActiveTexture(c.GL_TEXTURE0);
     }
 };
+
+pub const Preset = union(enum) { playlist: usize, mashup: [:0]const u8 };
 
 pub const Scene = struct {
     a: *pm.Deck,
@@ -287,6 +291,7 @@ pub const Scene = struct {
     size: Size = .{ .w = 0, .h = 0 },
     next_preset: usize = 0,
     next_switch: u64 = 0,
+    preset: ?Preset = null,
     opts: Options,
     library: pm.Library,
 
@@ -306,24 +311,49 @@ pub const Scene = struct {
         self.a.deinit();
     }
 
+    pub fn setFx(self: *Scene, fx: effects.Settings, beat: f32) void {
+        self.opts.fx = fx;
+        if (self.opts.beat_sensitivity != beat) {
+            self.a.setBeat(beat);
+            if (self.b) |b| b.setBeat(beat);
+            self.opts.beat_sensitivity = beat;
+        }
+    }
+
+    // Loading and recording are separate so the caller can load every live
+    // output before committing the new selection on any of them.
+    pub fn loadPreset(self: *Scene, preset: Preset, smooth: bool) !void {
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        state(self.size);
+        switch (preset) {
+            .playlist => |index| try self.a.loadPath(self.library.paths[index], self.library.bundledDir(self.library.paths_kind), smooth),
+            .mashup => |data| try self.a.loadData("mashup", data, smooth),
+        }
+    }
+
     fn cycle(self: *Scene, now: u64, startup: bool) !void {
         const paths = self.library.paths;
         if (startup) {
-            if (self.b) |b| try b.loadPath(self.library.deck_b.?, self.library.bundledDir(self.library.deck_b_kind));
-            if (self.library.splice) |data| return self.a.loadData("mashup", data);
-        } else if (paths.len <= 1 or now < self.next_switch) return;
+            if (self.library.splice) |data| {
+                try self.a.loadData("mashup", data, false);
+                self.preset = .{ .mashup = data };
+                return;
+            }
+        } else if (self.opts.live_control or paths.len <= 1 or now < self.next_switch) return;
         self.next_switch = now +| @as(u64, @intFromFloat(self.opts.preset_duration * std.time.ns_per_s));
         for (0..paths.len) |_| {
-            const path = paths[self.next_preset];
+            const index = self.next_preset;
+            const path = paths[index];
             self.next_preset = (self.next_preset + 1) % paths.len;
-            self.a.loadPath(path, self.library.bundledDir(self.library.paths_kind)) catch continue;
+            self.a.loadPath(path, self.library.bundledDir(self.library.paths_kind), false) catch continue;
+            self.preset = .{ .playlist = index };
             return;
         }
         if (startup) return error.PresetSwitchFailed;
         std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
     }
 
-    pub fn draw(self: *Scene, size: Size, audio: AudioFrame, now: u64) !void {
+    pub fn draw(self: *Scene, size: Size, audio: AudioFrame, now: u64, initial: ?Preset) !void {
         const first = self.size.w == 0;
         if (size.w != self.size.w or size.h != self.size.h) {
             try self.pipeline.a.resize(size);
@@ -335,7 +365,16 @@ pub const Scene = struct {
             self.size = size;
         }
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
-        try self.cycle(now, first);
+        if (first) {
+            if (self.b) |b| try b.loadPath(self.library.deck_b.?, self.library.bundledDir(self.library.deck_b_kind), false);
+        }
+        if (first and initial != null) {
+            // A deferred switch may fail if its source disappeared or the
+            // output cannot compile it. Use the startup source rather than blanking.
+            if (self.loadPreset(initial.?, false)) |_| {
+                self.preset = initial;
+            } else |_| try self.cycle(now, true);
+        } else try self.cycle(now, first);
         self.a.feed(self.b, audio.pcm);
         try self.pipeline.a.capture(self.a, size);
         if (self.b) |deck| try self.pipeline.b.capture(deck, size);

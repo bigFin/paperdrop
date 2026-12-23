@@ -1,0 +1,82 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: copper-lit folds flow through charcoal shadows.
+
+[preset00]
+preset_name=14-molten-amber
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.951
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=5
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.65
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.85
+fWarpScale=1.5
+fZoomExponent=1.0
+zoom=1.003
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.15
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=320
+wavecode_0_bAdditive=1
+wavecode_0_scaling=0.64
+wavecode_0_smoothing=0.67
+wavecode_0_r=0.92
+wavecode_0_g=0.65
+wavecode_0_b=0.26
+wavecode_0_a=0.29
+shapecode_0_enabled=1
+shapecode_0_sides=24
+shapecode_0_additive=1
+shapecode_0_num_inst=1
+shapecode_0_rad=0.10
+shapecode_0_r=0.93
+shapecode_0_g=0.32
+shapecode_0_b=0.09
+shapecode_0_a=0.22
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.12 + 0.18*min(mid_att,2);
+wave_0_per_point1=x = 0.04 + 0.92*sample + 0.06*value1; y = 0.5 + 0.16*sin(sample*9 - time*0.7) + 0.09*value2;
+shape_0_per_frame1=x = 0.5 + 0.26*sin(time*0.43); y = 0.46 + 0.13*cos(time*0.61); rad = 0.10 + 0.04*min(bass_att,2); a = 0.16 + 0.08*min(mid_att,2);
+per_frame_1=zoom = 1.003 + 0.009*min(bass_att,2);
+per_frame_2=dx = 0.003*cos(time*0.44);
+per_pixel_1=rot = 0.007*cos(x*9 - y*12 + time);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float phase = 17.0*uv.y - 7.0*uv.x + time*0.73;
+warp_4=`  float2 flow = float2(sin(phase),0.52*cos(phase+0.45))*(0.009+0.007*saturate(mid_att));
+warp_5=`  ret = GetMain(uv - flow);
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv-0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.67;
+comp_5=`  float heat = saturate(bass_att*0.48+mid_att*0.24);
+comp_6=`  float u = 1.75*p.x + 0.4*p.y;
+comp_7=`  float v = 8.3*p.y - 3.5*p.x + 2.6*sin(u+t) + 0.88*sin(3.0*u-0.6*t);
+comp_8=`  float fold = sin(v + 0.82*sin(v*0.49+u*2.8));
+comp_9=`  float edge = pow(0.5+0.5*fold,11.0);
+comp_10=`  float sheen = pow(0.5+0.5*cos(v*2.0+u*3.0),15.0);
+comp_11=`  float thread = 0.75+0.25*cos(122.0*p.y+38.0*p.x+sin(v)*7.0);
+comp_12=`  float wash = 0.51+0.49*cos(3.3*u-v*0.65+t*0.54);
+comp_13=`  float3 charcoal = float3(0.108,0.095,0.078);
+comp_14=`  float3 copper = float3(0.64,0.185,0.047);
+comp_15=`  float3 honey = float3(0.99,0.69,0.25);
+comp_16=`  float3 col = lerp(charcoal,copper,smoothstep(-0.55,0.8,fold)*(0.58+0.30*wash));
+comp_17=`  col += honey*thread*(edge*(0.47+0.29*heat) + sheen*wash*0.14);
+comp_18=`  ret = col + GetMain(uv+float2(0.007*sin(v),0.0))*0.18;
+comp_19=`}

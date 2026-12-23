@@ -2,6 +2,7 @@
 const std = @import("std");
 const eq = std.mem.eql;
 const effects = @import("effects.zig");
+const bounded = effects.bounded;
 const audio = @import("audio.zig");
 
 pub const usage =
@@ -12,10 +13,10 @@ pub const usage =
     \\  [--deck-b PATH | --deck-b-bundled FILENAME]
     \\  [--blend-mode mix|add|screen|multiply|difference|luma-key|wipe|radial-split|beat-crossfade|spiral-wipe]
     \\  [--blend-weight 0..1] [--kaleidoscope 1|2|4|6] [--hue-shift DEGREES]
-    \\  [--bloom 0..1] [--mirror off|horizontal|vertical|quad]
+    \\  [--bloom 0..1] [--vignette 0..1] [--chromatic 0..1] [--mirror off|horizontal|vertical|quad]
     \\  [--saturation 0..2] [--brightness 0..2] [--beat-sensitivity FLOAT]
     \\  [--audio [--audio-source desktop|mic] | --test-beat]
-    \\  [--status-fd FD | --export-still-png PATH [--width PX] [--height PX] [--frames N]]
+    \\  [--status-fd FD [--live-control] | --export-still-png PATH [--width PX] [--height PX] [--frames N]]
     \\paperdrop --export-mashup PATH (--mashup MOTION,OVERLAYS,WARP,COMP | --mashup-dir DIR [--mashup-seed U64] | --mashup-seed U64)
     \\paperdrop --preview-live [preset and compositor options] [--width PX] [--height PX] [--fps 1..60] [--frames N] [--test-beat]
     \\  Live preview writes top-down RGBA8 to stdout (default 384x216 at 24 fps); no audio capture.
@@ -47,6 +48,7 @@ pub const Options = struct {
     screensaver: bool = false,
     dismiss: bool = false,
     status_fd: ?i32 = null,
+    live_control: bool = false,
     still: ?[]const u8 = null,
     export_mashup: ?[]const u8 = null,
     preview_live: bool = false,
@@ -73,7 +75,7 @@ pub const Options = struct {
             const key = args[i];
             if (eq(u8, key, "--help")) return error.Help;
             if (eq(u8, key, "--version")) return error.Version;
-            inline for (.{ "audio", "test-beat", "screensaver", "dismiss-on-input", "preview-live" }, .{ "audio", "test_beat", "screensaver", "dismiss", "preview_live" }) |flag, field| {
+            inline for (.{ "audio", "test-beat", "screensaver", "dismiss-on-input", "preview-live", "live-control" }, .{ "audio", "test_beat", "screensaver", "dismiss", "preview_live", "live_control" }) |flag, field| {
                 if (eq(u8, key, "--" ++ flag)) {
                     @field(opts, field) = true;
                     continue :args_loop;
@@ -112,22 +114,23 @@ pub const Options = struct {
             } else if (eq(u8, key, "--mashup-seed")) {
                 opts.mashup_seed = try std.fmt.parseInt(u64, value, 10);
             } else if (eq(u8, key, "--beat-sensitivity")) {
-                opts.beat_sensitivity = try bounded(f32, value, 0, std.math.floatMax(f32));
+                opts.beat_sensitivity = try effects.beat(value);
             } else if (eq(u8, key, "--blend-mode")) {
                 opts.fx.blend = std.meta.stringToEnum(effects.Blend, value) orelse return error.InvalidBlendMode;
             } else if (eq(u8, key, "--blend-weight")) {
                 weight = try bounded(f32, value, 0, 1);
             } else if (eq(u8, key, "--bloom")) {
                 opts.fx.bloom = try bounded(f32, value, 0, 1);
+            } else if (eq(u8, key, "--vignette")) {
+                opts.fx.vignette = try bounded(f32, value, 0, 1);
+            } else if (eq(u8, key, "--chromatic")) {
+                opts.fx.chromatic = try bounded(f32, value, 0, 1);
             } else if (eq(u8, key, "--mirror")) {
                 opts.fx.mirror = std.meta.stringToEnum(effects.Mirror, value) orelse return error.InvalidMirror;
             } else if (eq(u8, key, "--kaleidoscope")) {
-                opts.fx.sectors = switch (try std.fmt.parseInt(u32, value, 10)) {
-                    1, 2, 4, 6 => |n| @intCast(n),
-                    else => return error.InvalidKaleidoscope,
-                };
+                opts.fx.sectors = try effects.parseSectors(value);
             } else if (eq(u8, key, "--hue-shift")) {
-                opts.fx.hue = @mod(try bounded(f32, value, -std.math.floatMax(f32), std.math.floatMax(f32)), 360);
+                opts.fx.hue = try effects.hue(value);
             } else if (eq(u8, key, "--saturation")) {
                 opts.fx.saturation = try bounded(f32, value, 0, 2);
             } else if (eq(u8, key, "--brightness")) {
@@ -164,6 +167,7 @@ pub const Options = struct {
         if (selections > 1 or (opts.deck_b != null and opts.deck_b_bundled != null)) return error.ConflictingPresetOptions;
         if ((opts.audio and opts.test_beat) or (source_set and !opts.audio)) return error.ConflictingAudioOptions;
         if (opts.dismiss and !opts.screensaver) return error.DismissRequiresScreensaver;
+        if (opts.live_control and opts.status_fd == null) return error.LiveControlRequiresStatusFd;
         const wayland_options = opts.status_fd != null or opts.output != null or opts.screensaver;
         if (opts.still != null and wayland_options) return error.ConflictingExportOptions;
         if (opts.export_mashup != null) {
@@ -188,12 +192,6 @@ pub fn validBundledBasename(name: []const u8) bool {
     var it = utf8.iterator();
     while (it.nextCodepoint()) |cp| if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return false;
     return true;
-}
-
-fn bounded(comptime T: type, s: []const u8, min: T, max: T) !T {
-    const n = try std.fmt.parseFloat(T, s);
-    if (!std.math.isFinite(n) or n < min or n > max) return error.OutOfRange;
-    return n;
 }
 
 fn positive(comptime T: type, s: []const u8, max: T) !T {
@@ -286,6 +284,34 @@ test "CLI accepts all blend and mirror values and bounds bloom" {
     }
     try std.testing.expectError(error.InvalidMirror, Options.parse(&.{ "--mirror", "diagonal" }));
     try std.testing.expectEqual(@as(f32, 0.8), (try Options.parse(&.{ "--bloom", "0.8" })).fx.bloom);
+}
+
+test "CLI accepts opt-in vignette and chromatic, rejecting non-finite and out-of-range values" {
+    const defaults = try Options.parse(&.{});
+    try std.testing.expect(defaults.fx.vignette == 0 and defaults.fx.chromatic == 0);
+    for ([_][]const u8{ "--vignette", "--chromatic" }) |flag| {
+        for ([_][]const u8{ "-0.01", "1.01", "nan", "inf", "-inf" }) |value| {
+            try std.testing.expectError(error.OutOfRange, Options.parse(&.{ flag, value }));
+        }
+    }
+    const enabled = try Options.parse(&.{ "--vignette", "1", "--chromatic", "0.8" });
+    try std.testing.expect(enabled.fx.vignette == 1 and enabled.fx.chromatic == 0.8);
+}
+
+test "CLI requires a dedicated live-control status fd and rejects all non-Wayland modes" {
+    const managed = [_][]const u8{ "--live-control", "--status-fd", "3" };
+    try std.testing.expect((try Options.parse(&managed)).live_control);
+    try std.testing.expectError(error.LiveControlRequiresStatusFd, Options.parse(&.{"--live-control"}));
+    try std.testing.expectError(error.InvalidStatusFd, Options.parse(&.{ "--status-fd", "0", "--live-control" }));
+    inline for (.{
+        .{ error.ConflictingExportOptions, [_][]const u8{ "--export-still-png", "a.png" } },
+        .{ error.ConflictingExportOptions, [_][]const u8{ "--export-mashup", "a.milk", "--mashup-seed", "1" } },
+        .{ error.ConflictingPreviewOptions, [_][]const u8{"--preview-live"} },
+        .{ error.ConflictingListOptions, [_][]const u8{"--list-bundled-presets"} },
+    }) |case| {
+        try std.testing.expectError(case[0], Options.parse(&(managed ++ case[1])));
+        try std.testing.expectError(case[0], Options.parse(&(case[1] ++ managed)));
+    }
 }
 
 test "CLI selects preview-specific defaults and accepts bounded stream overrides in either order" {

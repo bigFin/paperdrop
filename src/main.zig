@@ -114,10 +114,15 @@ fn run(opts: cli.Options, status: *live.Status) !void {
     var input: Audio = .{ .beat = opts.test_beat };
     if (opts.preview_live) return preview(opts, library, &input, status.signal);
     defer input.deinit();
-    if (opts.audio) input.start(opts.audio_source, status.signal) catch |err| switch (err) {
-        error.Shutdown => return,
-        else => return err,
-    };
+    if (opts.audio) {
+        // A launcher can inherit SIG_IGN or SA_NOCLDWAIT across process
+        // setup. Paperdrop owns and waits for both capture helpers itself.
+        posix.sigaction(posix.SIG.CHLD, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+        input.start(opts.audio_source, status.signal) catch |err| switch (err) {
+            error.Shutdown => return,
+            else => return err,
+        };
+    }
     if (opts.still) |name| {
         const path = try arena.allocator().dupeZ(u8, name);
         try still(opts, path, library, &input, status.signal);
@@ -163,7 +168,7 @@ fn still(opts: cli.Options, path: [:0]const u8, library: pm.Library, input: *Aud
             input.checkChild(fds[1].revents);
             if (timeout == 0 or timer.read() >= elapsed) break;
         }
-        try renderer.scene.draw(renderer.size, input.frame(opts.fps, elapsed), elapsed);
+        try renderer.scene.draw(renderer.size, input.frame(opts.fps, elapsed), elapsed, null);
     }
     try gl.exportPng(path, renderer.size);
 }
@@ -229,7 +234,7 @@ fn preview(opts: cli.Options, library: pm.Library, input: *Audio, signal: i32) !
             if (!try stream.wait(0, timeout_ms)) return;
             if (now >= next) break;
         }
-        try renderer.scene.draw(renderer.size, input.frame(opts.fps, now), now);
+        try renderer.scene.draw(renderer.size, input.frame(opts.fps, now), now, null);
         try gl.readRgba(renderer.size, pixels);
         gl.flipRgba(renderer.size, pixels, row);
         if (!try stream.write(pixels)) return;
@@ -248,4 +253,5 @@ test {
     _ = @import("audio.zig");
     _ = @import("effects.zig");
     _ = @import("live.zig");
+    _ = @import("control.zig");
 }

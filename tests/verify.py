@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Run with dbus-run-session; writes logs, PNGs, and the process trace to evidence/."""
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -8,16 +9,18 @@ from pathlib import Path
 import select
 import signal
 import statistics
+import struct
 import subprocess as sp
 import sys
 import tempfile
+import termios
 import time
-from helper_lifecycle import check_helpers
+from helper_lifecycle import check_helpers, children, state, wait_for
 
 binary, evidence = map(lambda x: Path(x).resolve(), sys.argv[1:3])
 evidence.mkdir(parents=True, exist_ok=False)
 presets = sorted(Path("presets").glob("*.milk"))
-assert len(presets) == 12, presets
+assert len(presets) == 18, presets
 width, height = 640, 360
 blend_modes = ("mix", "add", "screen", "multiply", "difference", "luma-key", "wipe",
                "radial-split", "beat-crossfade", "spiral-wipe")
@@ -86,13 +89,15 @@ def render(name, *args, test_beat=True, blank=False, trace=False, cwd=None, min_
 
 
 @contextlib.contextmanager
-def client(name, *args, env=None):
+def client(name, *args, env=None, control=False, ignore_sigchld=False):
     r, w = os.pipe()
     try:
         with os.fdopen(r, "rb", buffering=0) as reader, (evidence / (name + ".log")).open("wb") as log:
             cmd = [binary, "--status-fd", str(w), *args]
             print("+", *cmd, flush=True)
-            with process(cmd, pass_fds=(w,), stderr=log, env=env) as p:
+            with process(cmd, pass_fds=(w,), stderr=log, env=env,
+                         stdin=sp.PIPE if control else None, bufsize=0,
+                         preexec_fn=ignore_child_signal if ignore_sigchld else None) as p:
                 os.close(w)
                 w = None
 
@@ -109,6 +114,10 @@ def client(name, *args, env=None):
     finally:
         if w is not None:
             os.close(w)
+
+
+def ignore_child_signal():
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
 
 
 def difference(a, b):
@@ -236,7 +245,257 @@ def check_post_fx(root):
         assert lit[-1] > lit[0] and all(a <= b for a, b in zip(lit, lit[1:])), (channel, min(lit), max(lit))
         assert min(lit) >= 100 and max(lit) < 255, (channel, min(lit), max(lit))
     print(f"bloom ramp: {len(lit)} samples per channel, {ramp[0]}→{ramp[-1]} dry, {lit[0]}→{lit[-1]} wet, 0 inversions", flush=True)
+
+    # A nonuniform grayscale input makes color dispersion visible as a split
+    # and lets us check vignette attenuation without relying on a preset's time.
+    ramp = shader_preset(root, "neutral-radial-ramp", "float3(0.2, 0.2, 0.2) + 0.65*uv.x")
+    dry = render("radial-fx-default", "--preset", ramp, test_beat=False)
+    off = render("radial-fx-explicit-zero", "--preset", ramp, "--vignette", "0", "--chromatic", "0", test_beat=False)
+    assert dry == off
+    vignette = render("vignette-0.8", "--preset", ramp, "--vignette", "0.8", test_beat=False)
+    dispersed = render("chromatic-0.8", "--preset", ramp, "--chromatic", "0.8", test_beat=False)
+    beat = render("chromatic-0.8-beat", "--preset", ramp, "--chromatic", "0.8")
+
+    def at(data, x, y):
+        i = 3 * (y * width + x)
+        return tuple(data[i:i+3])
+
+    center = (width//2, height//2)
+    corner = (width-1, height-1)
+    assert at(vignette, *center) == at(dry, *center)
+    assert 0.18 < sum(at(vignette, *corner)) / sum(at(dry, *corner)) < 0.25
+    # Equal physical axis offsets receive equal attenuation (to rounding).
+    ratios = []
+    for x, y in ((center[0] + 165, center[1]), (center[0], center[1] + 165)):
+        ratios.append(sum(at(vignette, x,y)) / sum(at(dry, x,y)))
+    assert abs(ratios[0] - ratios[1]) < 0.015, ratios
+    assert all(dispersed[i] == beat[i] == dry[i] for i in range(1, len(dry), 3))
+    assert at(dispersed, *center) == at(dry, *center)
+    edge = (width-14, height//2)
+    r, g, b = at(dispersed, *edge)
+    rb, gb, bb = at(beat, *edge)
+    # Mean over an edge band is less sensitive than a single byte to RGB8 rounding.
+    def edge_gap(data):
+        values = [at(data, x, y) for x in range(width-40, width-8) for y in range(height//4, 3*height//4)]
+        return statistics.mean(r - b for r, _, b in values)
+
+    dry_gap, beat_gap = edge_gap(dispersed), edge_gap(beat)
+    assert r > g > b and gb == g and beat_gap > dry_gap + 0.1, (r, g, b, rb, gb, bb, dry_gap, beat_gap)
+    print(f"vignette corner {at(dry, *corner)} → {at(vignette, *corner)}, center unchanged; "
+          f"chromatic edge {at(dry, *edge)} → {(r,g,b)} silent / {(rb,gb,bb)} beat, "
+          f"edge band mean red–blue split {dry_gap:.2f} / {beat_gap:.2f}", flush=True)
     return fixture
+
+
+def check_live_control(root):
+    replies = []
+    frames = []
+    capture = root / "managed-audio"
+    capture.mkdir()
+    # Feed real PCM through Paperdrop's capture subprocess path without
+    # depending on, or connecting to, the desktop audio session.
+    helpers = {
+        "wpctl": '''print('node.name = "managed.fixture"\\nmedia.class = "Audio/Sink"\\nobject.serial = "81"')''',
+        "pw-record": '''import math, os, struct, time
+chunk = b"".join(struct.pack("<hh", v, v) for v in
+                 (int(12500*math.sin(i*2*math.pi/480)) for i in range(480)))
+while True:
+    os.write(1, chunk)
+    time.sleep(0.01)
+''',
+    }
+    for name, body in helpers.items():
+        helper = capture / name
+        helper.write_text(f"#!{sys.executable}\n{body}\n")
+        helper.chmod(0o755)
+    live_options = ("--live-control", "--audio", "--output", "HEADLESS-1",
+                    "--deck-b-bundled", "07-kaleido-lotus.milk", "--blend-weight", "0")
+    with client("managed-control", *live_options, control=True, env=dict(os.environ, PATH=str(capture))) as (app, expect):
+        expect(b"READY")
+        pid = app.pid
+        capture_pid, = wait_for(lambda: children(pid))
+
+        def alive():
+            assert app.pid == pid and app.poll() is None
+            assert children(pid) == [capture_pid] and state(capture_pid) not in (None, "Z")
+
+        def frame(label):
+            alive()
+            path = evidence / f"managed-{label}.png"
+            call(["grim", "-o", "HEADLESS-1", path])
+            data = rgb(path)
+            return path, data
+
+        def sample(label, previous=None):
+            # Screenshots may race the next Wayland swap. Require a visible,
+            # nonblank frame and keep trying briefly if the old frame is shown.
+            for i in range(8):
+                path, data = frame(f"{label}-{i}")
+                spread = variance(data, 3)
+                lit = sum(any(data[i:i+3]) for i in range(0, len(data), 3))
+                assert spread > 5 and lit > 2000, (path, spread, lit)
+                if previous is None or difference(data, previous) > 0.9:
+                    frames.append({"label": label, "variance": spread, "lit_pixels": lit,
+                                   "sha256": hashlib.sha256(data).hexdigest()})
+                    return data
+            raise AssertionError((label, "no visible frame change", pid))
+
+        def send(command, reply):
+            app.stdin.write(command + b"\n")
+            expect(reply)
+            alive()
+            replies.append(reply.decode())
+
+        before = sample("before")
+        send(b"FX 1 bloom=0.7 kaleido=4 mirror=quad vignette=0.5 chromatic=0.4 hue=90 beat=1.4", b"OK 1")
+        after_fx = sample("fx", before)
+        send(b"MASHUP 2 99", b"OK 2")
+        after_mashup = sample("mashup", after_fx)
+        send(b"NEXT 3", b"OK 3")
+        after_next = sample("next", after_mashup)
+        send(b"FX 4 bloom=9.9", b"ERR 4 OutOfRange")
+        sample("after-invalid", after_next)
+
+        # Read fragmented lines, drain an oversized line, then resume parsing
+        # a CRLF command in the same burst. Invalid UTF-8 still has a sequence.
+        app.stdin.write(b"FX 5 bright=0 ")
+        send(b"\xff", b"ERR 5 InvalidUtf8")
+        app.stdin.write(b"FX 6 " + b"x" * 4500 + b"\nFX 7\r\n")
+        for reply in (b"ERR 6 LineTooLong", b"OK 7"):
+            expect(reply)
+            replies.append(reply.decode())
+        send(b"FX 8 bright=0 bloom=9.9", b"ERR 8 OutOfRange")
+        sample("after-oversize-and-invalid")  # Invalid FX did not set brightness to zero.
+
+        output("HEADLESS-1", "disable")
+        expect(b"WAITING_FOR_OUTPUT")
+        send(b"PREV 9", b"OK 9")
+        send(b"FX 10 hue=0", b"OK 10")
+        output("HEADLESS-1", "enable")
+        expect(b"READY")
+        sample("returned-output")
+        app.stdin.write(b"FX 11 bright=0")  # EOF discards an unterminated command.
+        app.stdin.close()
+        assert app.wait(timeout=8) == 0
+        assert state(capture_pid) is None
+
+    log = (evidence / "managed-control.log").read_text()
+    assert "preset_switch_failed" not in log and "OpenGL frame failed" not in log, log
+    assert log.count("PipeWire desktop capture: managed.fixture") == 1 and "capture stopped" not in log
+    selected = [line.removeprefix("info: deck A: ") for line in log.splitlines() if line.startswith("info: deck A: ")]
+    assert selected == [presets[0].name, "mashup", presets[1].name, presets[0].name], log
+    assert len({frame["sha256"] for frame in frames}) == len(frames)
+    result = {"pid": pid, "capture_pid": int(capture_pid), "replies": replies, "frames": frames, "exit": 0, "deck_a": selected}
+    (evidence / "managed-control.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(f"live control: PID {pid} and PCM helper PID {capture_pid} unchanged, {len(frames)} distinct nonblank Wayland frames, "
+          f"{len(replies)} exact replies, output recovery and EOF exit 0", flush=True)
+
+    # A pinned single preset has no playlist but can still roll. A hot roll
+    # must use the original catalog even if its pathname is replaced.
+    catalog = root / "managed-catalog"
+    catalog.mkdir()
+    (catalog / presets[0].name).write_bytes(presets[0].read_bytes())
+    with client("managed-pinned", "--live-control", "--preset", presets[0], "--output", "HEADLESS-1",
+                env=dict(os.environ, PAPERDROP_PRESETS_DIR=str(catalog)), control=True) as (app, expect):
+        expect(b"READY")
+        original = root / "managed-original"
+        catalog.rename(original)
+        catalog.mkdir()
+        (catalog / presets[0].name).write_text("not a preset")
+        app.stdin.write(b"NEXT 1\nMASHUP 2 99\n")
+        expect(b"ERR 1 NoPlaylist")
+        expect(b"OK 2")
+        (original / presets[0].name).unlink()
+        (original / presets[0].name).symlink_to(presets[0].resolve())
+        app.stdin.write(b"MASHUP 3 99\nFX 4\n")
+        expect(b"ERR 3 SymLinkLoop")
+        expect(b"OK 4")
+        app.stdin.close()
+        assert app.wait(timeout=8) == 0
+    assert "preset_switch_failed" not in (evidence / "managed-pinned.log").read_text()
+
+    external = root / "managed-external"
+    external.mkdir()
+    candidate = external / "source.milk"
+    candidate.symlink_to(presets[0].resolve())
+    with client("managed-external", "--live-control", "--mashup-dir", external, "--mashup-seed", "0",
+                "--output", "HEADLESS-1", control=True) as (app, expect):
+        expect(b"READY")
+        app.stdin.write(b"MASHUP 1 99\n")
+        expect(b"OK 1")
+        candidate.unlink()
+        app.stdin.write(b"MASHUP 2 99\n")
+        expect(b"ERR 2 NoMilkPresets")
+        candidate.symlink_to(presets[1].resolve())
+        app.stdin.write(b"MASHUP 3 99\n")
+        app.stdin.close()
+        expect(b"OK 3")
+        assert app.wait(timeout=8) == 0
+    log = (evidence / "managed-external.log").read_text()
+    assert "preset_switch_failed" not in log and log.count("info: deck A: mashup") == 3, log
+
+
+def check_control_eof_drain():
+    commands = [(f"FX {seq}\n", f"OK {seq}\n") if seq % 2 else
+                (f"BAD {seq}\n", f"ERR {seq} UnknownCommand\n") for seq in range(1, 451)]
+    burst = "".join(cmd for cmd, _ in commands).encode()
+    expected = "".join(reply for _, reply in commands).encode()
+    for resume in (True, False):
+        r, w = os.pipe()
+        try:
+            capacity = fcntl.fcntl(w, fcntl.F_SETPIPE_SZ, 4096)
+            assert len(burst) <= os.fpathconf(w, "PC_PIPE_BUF") and len(expected) > capacity
+            name = "resume-status" if resume else "wedged-status"
+            with (evidence / (name + ".log")).open("wb") as log, process(
+                [binary, "--live-control", "--output", "NO-SUCH-OUTPUT", "--status-fd", str(w)],
+                pass_fds=(w,), stderr=log, stdin=sp.PIPE, bufsize=0,
+            ) as app:
+                os.close(w)
+                w = None
+                assert select.select([r], [], [], 8)[0] and os.read(r, 512) == b"WAITING_FOR_OUTPUT\n"
+                assert app.stdin.write(burst) == len(burst)
+                wait_for(lambda: struct.unpack("i", fcntl.ioctl(r, termios.FIONREAD, bytes(4)))[0] >= capacity - 32)
+                before = time.monotonic()
+                app.stdin.close()
+                if resume:
+                    time.sleep(0.15)  # Let the renderer see HUP while still backpressured.
+                    assert app.poll() is None
+                    replies = bytearray()
+                    end = time.monotonic() + 5
+                    while True:
+                        assert select.select([r], [], [], max(0, end - time.monotonic()))[0]
+                        chunk = os.read(r, 8192)
+                        if not chunk:
+                            break
+                        replies.extend(chunk)
+                    assert replies == expected, (len(replies), len(expected), replies[-80:])
+                    assert app.wait(timeout=5) == 0
+                    print(f"stdin HUP with full status pipe: drained all {len(commands)} ordered replies; exit 0", flush=True)
+                else:
+                    assert app.wait(timeout=5) == 0
+                    elapsed = time.monotonic() - before
+                    assert 1.8 <= elapsed < 4.5, elapsed
+                    print(f"stdin HUP with permanently wedged status pipe: exit 0 in {elapsed:.3f}s", flush=True)
+        finally:
+            os.close(r)
+            if w is not None:
+                os.close(w)
+
+    # /dev/null returns a read EOF, not POLLHUP. Detect it even when the
+    # first status notification cannot fit in the pipe.
+    r, w = os.pipe()
+    try:
+        capacity = fcntl.fcntl(w, fcntl.F_SETPIPE_SZ, 4096)
+        assert os.write(w, b"x" * capacity) == capacity
+        with (evidence / "wedged-status-devnull.log").open("wb") as log, process(
+            [binary, "--live-control", "--output", "NO-SUCH-OUTPUT", "--status-fd", str(w)],
+            pass_fds=(w,), stderr=log, stdin=sp.DEVNULL,
+        ) as app:
+            assert app.wait(timeout=5) == 0
+        print("stdin read EOF without POLLHUP and wedged status pipe: exit 0", flush=True)
+    finally:
+        os.close(w)
+        os.close(r)
 
 
 def check_mashup_export(root):
@@ -394,10 +653,10 @@ def check_mashup_compatibility(root):
     render("shaderless-mashup", "--mashup", do_mashup(shaderless, shaderless))
 
 
-def check_runtime_faults():
+def check_runtime_faults(root):
     shim = os.environ.get("PAPERDROP_TEST_SHIM")
     if not shim:
-        print("Optional EGL/Wayland fault injection not requested (PAPERDROP_TEST_SHIM unset)", flush=True)
+        print("Optional EGL/Wayland/projectM fault injection not requested (PAPERDROP_TEST_SHIM unset)", flush=True)
         return
     env = dict(os.environ, LD_PRELOAD=shim)
     render("egl-device-fallback", "--preset", presets[0], test_beat=False,
@@ -415,6 +674,50 @@ def check_runtime_faults():
         trace = (evidence / "cleanup-context-failure.log").read_text()
         assert "invalid GL deletion" not in trace, trace
         print("teardown without a current EGL context: returned error without GL deletion", flush=True)
+
+    catalog = root / "rollback-catalog"
+    catalog.mkdir()
+    red = shader_preset(catalog, "01-red", "float3(0.8,0.1,0.2)")
+    blue = shader_preset(catalog, "02-blue", "float3(0.1,0.2,0.8)")
+    roll_catalog = root / "rollback-roll"
+    roll_catalog.mkdir()
+    roll_source = roll_catalog / red.name
+    roll_source.write_bytes(red.read_bytes())
+    for verb in ("NEXT", "PREV", "MASHUP"):
+        name = "rollback-" + verb.lower()
+        initial = ("--mashup", ",".join([str(red)] * 4)) if verb == "MASHUP" else ()
+        committed = "mashup" if initial else red.name
+        command = (lambda seq: f"MASHUP {seq} 99\n".encode()) if initial else (lambda seq: f"{verb} {seq}\n".encode())
+        fixture_env = dict(env, PD_TEST_FAIL_SMOOTH_LOAD="4" if initial else "2",
+                           PAPERDROP_PRESETS_DIR=str(roll_catalog if initial else catalog))
+        with client(name, "--live-control", *initial, env=fixture_env, control=True) as (app, expect):
+            expect(b"READY")
+            if initial:
+                app.stdin.write(command(0))
+                expect(b"OK 0")
+                # The last committed red mashup is now owned by the live
+                # controller, and no longer matches the catalog on disk.
+                roll_source.write_bytes(blue.read_bytes())
+            app.stdin.write(command(1))
+            expect(b"ERR 1 PresetSwitchFailed")
+            trace = (evidence / (name + ".log")).read_text()
+            _, after = trace.split("injected second-output load failure\n")
+            assert after == f"info: deck A: {committed}\n", trace  # Reloaded before replying.
+            for output_name in ("HEADLESS-1", "HEADLESS-2"):
+                image = evidence / f"{name}-{output_name}.png"
+                call(["grim", "-o", output_name, image])
+                pixels = rgb(image)
+                offset = 3 * (width * (height // 2) + width // 2)
+                pixel = pixels[offset:offset+3]
+                assert all(abs(a - b) <= 1 for a, b in zip(pixel, (204, 26, 51), strict=True)), (name, output_name, pixel)
+            app.stdin.write(command(2))
+            expect(b"OK 2")  # The failed switch did not advance the cursor.
+            app.stdin.close()
+            assert app.wait(timeout=8) == 0
+        target = "mashup" if initial else blue.name
+        trace = (evidence / (name + ".log")).read_text()
+        assert trace.endswith(f"info: deck A: {target}\n" * 2), trace
+        print(f"{verb}: second output failed; both outputs kept the committed image; retry succeeded", flush=True)
 
 
 def check_bundled_catalog(root):
@@ -480,7 +783,7 @@ def mashup_sources(name):
 
 def exercise(root, linked_dir):
     check_helpers(root, evidence, client)
-    check_runtime_faults()
+    check_runtime_faults(root)
     swatches = check_blend_math(root)
     fixture = check_post_fx(root)
     check_live_preview(root, swatches, fixture)
@@ -561,6 +864,8 @@ def exercise(root, linked_dir):
         expect(b"WAITING_FOR_OUTPUT")
         output("HEADLESS-1", "enable")
         expect(b"READY")
+    check_live_control(root)
+    check_control_eof_drain()
     with client("two-outputs", "--deck-b", presets[1], "--test-beat") as (_, expect):
         expect(b"READY")
     with client("screensaver", "--screensaver", "--dismiss-on-input", "--output", "HEADLESS-1", "--test-beat") as (p, expect):

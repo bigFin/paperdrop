@@ -39,7 +39,7 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   be resolved or goes away, the visualizer continues without audio, never with
   a fallback microphone. To record the default source, explicitly opt in with
   `--audio --audio-source mic`.
-- The 12 bundled starters are original GPL-3.0-only presets. Paperdrop looks
+- The 18 bundled starters are original GPL-3.0-only presets. Paperdrop looks
   in `PAPERDROP_PRESETS_DIR` if set, otherwise in `../share/paperdrop/presets`
   relative to the executable, then in `./presets`. `--list-bundled-presets`
   must be used alone. It prints the selectable `.milk` basenames in sorted
@@ -65,7 +65,9 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   `beat-crossfade` uses PCM energy to animate the mix, and uses the weight
   alone when silent. `spiral-wipe` sweeps an animated spiral across the frame.
   Use `--mirror horizontal|vertical|quad` to fold the image across one or both
-  axes and `--bloom 0..1` to add glow around highlights. Mirror, bloom,
+  axes and `--bloom 0..1` to add glow around highlights. Use `--vignette 0..1`
+  to darken the edges and `--chromatic 0..1` for beat-sensitive color separation.
+  Both default to zero. Mirror, bloom, vignette, chromatic,
   kaleidoscope, and color grade work with either one or two decks.
 
 ## Headless live preview
@@ -81,13 +83,33 @@ are no separators between frames. Logs go to stderr. `--frames N` stops after
 exactly N frames; without it, close the read end or send SIGINT or SIGTERM to
 stop. If stopped during a write, discard any incomplete final frame.
 
-## Status pipe and development
+## Managed Wayland control
 
 Pass an inherited writable descriptor >=3 via `--status-fd FD`. The engine emits
 `READY\n` after the first real buffer on each selected output,
 `WAITING_FOR_OUTPUT\n` if no selected output is present, and best-effort
 `ERROR <name>\n` on a fatal runtime failure. Status is only available in
 Wayland mode. ProjectM preset-switch failure callbacks also go to stderr.
+
+Add `--live-control` to read UTF-8 commands from stdin, one line at a time
+(up to 4096 bytes before the newline). Keep the status pipe drained: for
+each command with a decimal sequence token the engine writes `OK <seq>\n`
+or `ERR <seq> <reason>\n` there. Start sending after `READY` or
+`WAITING_FOR_OUTPUT`. Close stdin to stop the process cleanly. Paperdrop drains
+pending commands and replies after stdin closes. If the status pipe stays
+blocked for two seconds during that drain, Paperdrop exits anyway.
+
+| Command | Effect |
+| --- | --- |
+| `FX 1 bloom=0.7 mirror=quad` | Update only the named controls. The keys are `blend`, `weight`, `kaleido`, `mirror`, `bloom`, `vignette`, `chromatic`, `hue`, `sat`, `bright`, and `beat`. Values use the same ranges and modes as the corresponding flags. An invalid update changes nothing. |
+| `NEXT 2` / `PREV 3` | Soft-switch Deck A around the active playlist. A single selected preset or startup mashup returns `NoPlaylist`. |
+| `MASHUP 4 99` | Soft-switch Deck A to a four-way splice from the pinned bundled catalog or the active `--mashup-dir`, seeded with an unsigned 64-bit decimal. This keeps the playlist position if one is active. |
+
+Commands keep the Wayland surfaces, projectM decks, and audio capture running.
+If the selected output is absent, a preset command records the selection for
+when the output returns; shader compilation still requires a renderable output.
+
+## Development
 
 ~~~sh
 nix develop -c zig build test
@@ -109,6 +131,6 @@ starter. To exercise the EGL fallback and layer-close races on demand, build
 and enable the fixture-only fault shim:
 
 ~~~sh
-nix develop -c sh -c 'cc -shared -fPIC $(pkg-config --cflags egl wayland-client) -o /tmp/paperdrop-faults.so tests/runtime_faults.c -ldl'
+nix develop -c sh -c 'cc -shared -fPIC $(pkg-config --cflags egl wayland-client projectM-4) -o /tmp/paperdrop-faults.so tests/runtime_faults.c -ldl'
 PAPERDROP_TEST_SHIM=/tmp/paperdrop-faults.so dbus-run-session -- python3 tests/verify.py ./result/bin/paperdrop /tmp/paperdrop-fault-evidence
 ~~~

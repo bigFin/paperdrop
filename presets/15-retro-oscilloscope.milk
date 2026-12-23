@@ -1,0 +1,82 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: harmonic traces hang over a curved phosphor grid.
+
+[preset00]
+preset_name=15-retro-oscilloscope
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.974
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=1
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.70
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.55
+fWarpScale=1.0
+fZoomExponent=1.0
+zoom=1.001
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.01
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=512
+wavecode_0_bAdditive=1
+wavecode_0_scaling=0.66
+wavecode_0_smoothing=0.53
+wavecode_0_r=0.31
+wavecode_0_g=1.0
+wavecode_0_b=0.40
+wavecode_0_a=0.50
+shapecode_0_enabled=1
+shapecode_0_sides=4
+shapecode_0_additive=1
+shapecode_0_num_inst=1
+shapecode_0_rad=0.022
+shapecode_0_r=0.16
+shapecode_0_g=0.93
+shapecode_0_b=0.51
+shapecode_0_a=0.24
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.47 + 0.24*min(treb_att,2);
+wave_0_per_point1=t = sample*6.283185; x = 0.5 + 0.27*sin(3*t + time*0.61) + 0.055*value1; y = 0.5 + 0.28*sin(2*t) + 0.08*value2;
+shape_0_per_frame1=x = 0.5 + 0.27*sin(time*2.3); y = 0.5 + 0.28*sin(time*1.53); rad = 0.015 + 0.007*min(bass_att,2); a = 0.28 + 0.12*min(treb_att,2);
+per_frame_1=zoom = 1.001 + 0.004*min(bass_att,2);
+per_frame_2=rot = 0.002*sin(time*0.84);
+per_pixel_1=zoom = zoom + 0.002*rad;
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv-0.5;
+warp_4=`  ret = GetMain(uv + p*(0.003+0.006*dot(p,p)));
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv-0.5)*2.0;
+comp_4=`  p *= 1.0+0.10*dot(p,p);
+comp_5=`  float bassLift = saturate(bass_att*0.57);
+comp_6=`  float2 q = p/float2(0.75+0.075*bassLift,0.67+0.06*bassLift);
+comp_7=`  float theta = acos(clamp(q.y,-1.0,1.0));
+comp_8=`  float phase = time*0.64 + 0.31*sin(time*0.44);
+comp_9=`  float lineA = cos(1.5*theta+phase);
+comp_10=`  float lineB = cos(1.5*theta-phase);
+comp_11=`  float d = min(abs(abs(q.x)-abs(lineA)),abs(abs(q.x)-abs(lineB)));
+comp_12=`  float inside = 1.0-smoothstep(0.97,1.06,max(abs(q.x),abs(q.y)));
+comp_13=`  float signal = (exp(-133.0*d) + 0.30*exp(-16.0*d))*inside;
+comp_14=`  float2 cell = abs(frac(p*float2(7.4,5.0)+0.5)-0.5);
+comp_15=`  float grid = exp(-124.0*min(cell.x,cell.y));
+comp_16=`  float scan = 0.78+0.22*cos(514.0*uv.y);
+comp_17=`  float3 phos = lerp(float3(0.19,1.0,0.36),float3(0.15,0.79,0.97),0.5+0.5*cos(q.y*4.5+phase));
+comp_18=`  float3 col = float3(0.021,0.076,0.064) + float3(0.023,0.20,0.15)*grid;
+comp_19=`  ret = scan*(col + phos*signal*(0.76+0.26*bassLift) + GetMain(uv)*float3(0.18,0.41,0.32));
+comp_20=`}

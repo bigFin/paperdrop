@@ -43,6 +43,10 @@ marker.write_text(json.dumps([os.getpid(), list(signal.pthread_sigmask(signal.SI
 if name == 'wpctl' and os.environ['PD_HELPER_MODE'] != 'stall':
     print('  * node.name = "fixture.sink"\\n  * media.class = "Audio/Sink"\\n  * object.serial = "81"')
 else:
+    if os.environ['PD_HELPER_MODE'] == 'exit':
+        while not marker.with_suffix('.exit').exists():
+            time.sleep(0.01)
+        sys.exit(0)
     if os.environ['PD_HELPER_MODE'] in ('stall', 'eof'):
         os.close(1)
     time.sleep(30)
@@ -128,3 +132,41 @@ else:
             wait_for(lambda: state(pid) is None and not children(app.pid), timeout=2)
             assert app.poll() is None
             print(f"idle/no-output recorder {mode}: reaped; renderer stayed alive", flush=True)
+
+    managed = ("--audio", "--live-control", "--output", "NO-SUCH-OUTPUT")
+    inspect_only = root / "inspect-only"
+    inspect_only.mkdir()
+    (inspect_only / "wpctl").symlink_to(helpers / "wpctl")
+    for name, env in (("wpctl", dict(os.environ, PATH="")),
+                      ("pw-record", dict(environment("ignored-missing-recorder", "hold"), PATH=str(inspect_only)))):
+        test_name = "sigchld-ignored-missing-" + name
+        with client(test_name, *managed, env=env, control=True, ignore_sigchld=True) as (app, expect):
+            expect(b"WAITING_FOR_OUTPUT")
+            expected = "WpctlNotFound" if name == "wpctl" else "capture stopped"
+            log = evidence / f"{test_name}.log"
+            # The renderer can announce WAITING before a missing recorder's
+            # failed exec has been detected. Observe the reap before sampling.
+            wait_for(lambda: expected in log.read_text() and app.poll() is None and not children(app.pid), timeout=2)
+            for _ in range(20):
+                assert app.poll() is None and children(app.pid) == []
+                time.sleep(0.02)
+            app.stdin.close()
+            assert app.wait(timeout=2) == 0
+        print(f"inherited SIGCHLD=SIG_IGN, missing {name}: zero children/zombies in 20 samples, EOF exit 0", flush=True)
+
+    for stop in ("recorder-term", "recorder-exit", "stdin-eof"):
+        env = environment("ignored-" + stop, "exit" if stop == "recorder-exit" else "hold")
+        with client("sigchld-ignored-" + stop, *managed, env=env, control=True, ignore_sigchld=True) as (app, expect):
+            expect(b"WAITING_FOR_OUTPUT")
+            pid = marker(env, "pw-record")
+            assert str(pid) in children(app.pid) and state(pid) not in (None, "Z")
+            if stop != "stdin-eof":
+                if stop == "recorder-term":
+                    os.kill(pid, signal.SIGTERM)
+                else:
+                    Path(env["PD_HELPER_MARKER"] + ".pw-record").with_suffix(".exit").touch()
+                wait_for(lambda: state(pid) is None and not children(app.pid), timeout=2)
+                assert app.poll() is None
+            app.stdin.close()
+            assert app.wait(timeout=2) == 0 and state(pid) is None
+        print(f"inherited SIGCHLD=SIG_IGN, {stop}: recorder reaped, EOF exit 0", flush=True)

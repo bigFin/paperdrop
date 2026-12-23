@@ -32,6 +32,12 @@ const preset_names = [_][]const u8{
     "10-aurora-warp",
     "11-hyper-tunnel",
     "12-prism-fracture",
+    "13-bioluminescent-abyss",
+    "14-molten-amber",
+    "15-retro-oscilloscope",
+    "16-velvet-horizon",
+    "17-fractal-bloom",
+    "18-starlight-warp",
 };
 const preset_sources: [preset_names.len][]const u8 = sources: {
     var sources: [preset_names.len][]const u8 = undefined;
@@ -92,7 +98,7 @@ test "presets: every bundled preset parses and splices cleanly" {
     }
 
     // The modular sum covers every combination in any three domains, and every
-    // preset in each domain, in 12^3 = 1,728 cases rather than 20,736.
+    // preset in each domain, in 18^3 = 5,832 cases rather than 104,976.
     for (&parsed, 0..) |*motion, m| {
         for (&parsed, 0..) |*overlays, o| {
             for (&parsed, 0..) |*warp, w| {

@@ -13,6 +13,8 @@ uniform float hue;
 uniform float saturation;
 uniform float brightness;
 uniform float bloom;
+uniform float uVignette;
+uniform float uChromatic;
 uniform int mirror;
 uniform float uAudioEnergy;
 uniform float uTime;
@@ -99,6 +101,14 @@ const vec2 taps[8] = vec2[8](
 
 void main() {
     vec3 rgb = composite(uv);
+    if (uChromatic > 0.0) {
+        float amount = uChromatic * (0.4 + 0.6 * uAudioEnergy);
+        vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
+        float radius = length(p) / (0.5 * length(vec2(aspect, 1.0)));
+        vec2 offset = (uv - 0.5) * (0.045 * amount * radius);
+        rgb.r = composite(clamp(uv + offset, 0.0, 1.0)).r;
+        rgb.b = composite(clamp(uv - offset, 0.0, 1.0)).b;
+    }
     if (bloom > 0.0) {
         vec3 glow = vec3(0.0);
         vec2 spread = pixelSize * max(2.5, 0.018 / pixelSize.y);
@@ -110,6 +120,11 @@ void main() {
         // preserves headroom and keeps the slope positive for a fixed halo.
         vec3 halo = glow * (bloom * 0.75 / 8.0);
         rgb += (1.0 - rgb) * halo;
+    }
+    if (uVignette > 0.0) {
+        vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
+        float radius = length(p) / (0.5 * length(vec2(aspect, 1.0)));
+        rgb *= 1.0 - uVignette * smoothstep(0.30, 1.0, radius);
     }
     color = vec4(rgb, 1.0);
 }

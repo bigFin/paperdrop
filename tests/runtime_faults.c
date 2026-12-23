@@ -2,6 +2,7 @@
 /* Opt-in fault injection; run only against the private Sway fixture. */
 #include <dlfcn.h>
 #include <EGL/egl.h>
+#include <projectM-4/projectM.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,44 @@ static const void *layer_impl;
 static int injected;
 static int reject_current;
 static EGLDisplay current_display;
+
+static struct {
+    projectm_handle handle;
+    projectm_preset_switch_failed_event callback;
+    void *user;
+} switch_callbacks[8];
+static unsigned callback_count;
+static unsigned smooth_loads;
+
+void projectm_set_preset_switch_failed_event_callback(projectm_handle instance,
+                                                      projectm_preset_switch_failed_event callback, void *user)
+{
+    void (*next)(projectm_handle, projectm_preset_switch_failed_event, void *) =
+        dlsym(RTLD_NEXT, "projectm_set_preset_switch_failed_event_callback");
+    if (getenv("PD_TEST_FAIL_SMOOTH_LOAD")) {
+        if (callback_count == sizeof(switch_callbacks) / sizeof(switch_callbacks[0])) abort();
+        switch_callbacks[callback_count].handle = instance;
+        switch_callbacks[callback_count].callback = callback;
+        switch_callbacks[callback_count++].user = user;
+    }
+    next(instance, callback, user);
+}
+
+void projectm_load_preset_data(projectm_handle instance, const char *data, bool smooth)
+{
+    void (*next)(projectm_handle, const char *, bool) = dlsym(RTLD_NEXT, "projectm_load_preset_data");
+    const char *fail_on = getenv("PD_TEST_FAIL_SMOOTH_LOAD");
+    if (fail_on && smooth && ++smooth_loads == strtoul(fail_on, NULL, 10)) {
+        for (unsigned i = 0; i < callback_count; ++i) {
+            if (switch_callbacks[i].handle == instance) {
+                switch_callbacks[i].callback("fixture", "injected second-output load failure", switch_callbacks[i].user);
+                return;
+            }
+        }
+        abort();
+    }
+    next(instance, data, smooth);
+}
 
 int wl_proxy_add_dispatcher(struct wl_proxy *proxy, wl_dispatcher_func_t dispatcher,
                             const void *implementation, void *data)

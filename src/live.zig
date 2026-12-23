@@ -11,14 +11,66 @@ const pm = @import("projectm.zig");
 const Audio = @import("audio.zig").Input;
 const AudioFrame = @import("audio.zig").Frame;
 const Options = @import("cli.zig").Options;
+const protocol = @import("control.zig");
 
 const alloc = std.heap.c_allocator;
 const eq = std.mem.eql;
+const Replies = struct {
+    bytes: [protocol.max_line + 256]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+
+    fn pending(self: *const Replies) bool {
+        return self.end != self.start;
+    }
+
+    fn append(self: *Replies, line: []const u8) bool {
+        if (line.len > self.bytes.len - self.end) return false;
+        @memcpy(self.bytes[self.end..][0..line.len], line);
+        self.end += line.len;
+        return true;
+    }
+};
+
 pub const Status = struct {
     const Event = enum { waiting, ready };
     fd: ?i32,
     signal: i32,
     last: ?Event = null,
+    replies: ?*Replies = null,
+
+    fn reply(s: *Status, seq: []const u8, result: anyerror!void) !void {
+        if (s.fd == null) return;
+        var buf: [protocol.max_line + 96]u8 = undefined;
+        const line = if (result) |_| try std.fmt.bufPrint(&buf, "OK {s}\n", .{seq}) else |err| try std.fmt.bufPrint(&buf, "ERR {s} {s}\n", .{ seq, @errorName(err) });
+        // A command is read only after all previous replies have drained.
+        if (!s.replies.?.append(line)) return error.StatusQueueFull;
+    }
+
+    fn blocked(s: Status) bool {
+        return if (s.replies) |q| q.pending() else false;
+    }
+
+    fn flush(s: *Status) !void {
+        const q = s.replies orelse return;
+        if (!q.pending()) return;
+        const n = posix.write(s.fd.?, q.bytes[q.start..q.end]) catch |err| switch (err) {
+            error.WouldBlock => return,
+            error.BrokenPipe => {
+                s.fd = null;
+                q.start = 0;
+                q.end = 0;
+                return;
+            },
+            else => return err,
+        };
+        if (n == 0) return error.WriteZero;
+        q.start += n;
+        if (!q.pending()) {
+            q.start = 0;
+            q.end = 0;
+        }
+    }
 
     pub fn update(s: *Status, selected: bool, all_committed: bool, input: ?*Audio) !void {
         const fd = s.fd orelse return;
@@ -26,6 +78,10 @@ pub const Status = struct {
         const next: Event = if (selected) .ready else .waiting;
         if (s.last == next) return;
         var line: []const u8 = if (selected) "READY\n" else "WAITING_FOR_OUTPUT\n";
+        if (s.replies) |queue| {
+            if (queue.append(line)) s.last = next;
+            return;
+        }
         // Keep shutdown responsive even when the supervisor's pipe is full.
         while (line.len != 0) {
             const capture = if (input) |audio| audio.pollfds() else @as([2]posix.pollfd, @splat(.{ .fd = -1, .events = 0, .revents = 0 }));
@@ -182,7 +238,7 @@ const Output = struct {
         const factor = o.scale120();
         return .{ .w = @intCast((o.width * factor + 60) / 120), .h = @intCast((o.height * factor + 60) / 120) };
     }
-    fn render(o: *Output, r: gl.Egl, opts: Options, library: pm.Library, frame: AudioFrame, now: u64) !void {
+    fn render(o: *Output, r: gl.Egl, opts: Options, library: pm.Library, frame: AudioFrame, now: u64, initial: ?gl.Preset) !void {
         const size = o.bufferSize();
         if (o.dirty) {
             if (o.viewport) |vp| vp.setDestination(@intCast(o.width), @intCast(o.height)) else o.surface.?.setBufferScale(@intCast(o.scale));
@@ -201,7 +257,7 @@ const Output = struct {
         try r.current(o.egl);
         r.uncap();
         if (o.scene == null) o.scene = try gl.Scene.init(opts, library);
-        try o.scene.?.draw(size, frame, now);
+        try o.scene.?.draw(size, frame, now, initial);
         try r.swap(o.egl);
     }
     fn closeLayer(o: *Output, r: gl.Egl) !void {
@@ -249,6 +305,11 @@ const Output = struct {
 
     fn matches(o: *const Output, opts: Options) bool {
         return if (opts.output) |name| eq(u8, name, o.name orelse "") else true;
+    }
+
+    fn switchable(o: *Output) ?*gl.Scene {
+        if (o.removed or o.closed) return null;
+        return if (o.scene) |*scene| scene else null;
     }
 };
 const Registry = struct {
@@ -358,16 +419,21 @@ const Registry = struct {
         if (env.compositor) |comp| comp.destroy();
     }
 };
-fn wait(display: *wl.Display, signal: i32, timeout: i32, input: *Audio) !bool {
-    if (!display.prepareRead()) return false;
+const Wait = struct { stop: bool = false, readable: bool = false, hangup: bool = false };
+
+fn wait(display: *wl.Display, status: *Status, timeout: i32, input: *Audio, watch_control: bool, buffered: bool) !Wait {
+    if (!display.prepareRead()) return .{};
     var prepared = true;
     defer if (prepared) display.cancelRead();
     const capture = input.pollfds();
     var fds = [_]posix.pollfd{
         .{ .fd = display.getFd(), .events = posix.POLL.IN, .revents = 0 },
-        .{ .fd = signal, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = status.signal, .events = posix.POLL.IN, .revents = 0 },
         capture[0],
         capture[1],
+        // Even with events=0 a pipe reports hangup while replies are blocked.
+        .{ .fd = if (watch_control) posix.STDIN_FILENO else -1, .events = if (buffered and status.blocked()) 0 else posix.POLL.IN, .revents = 0 },
+        .{ .fd = if (status.blocked()) status.fd.? else -1, .events = posix.POLL.OUT, .revents = 0 },
     };
     switch (display.flush()) {
         .SUCCESS => {},
@@ -375,16 +441,168 @@ fn wait(display: *wl.Display, signal: i32, timeout: i32, input: *Audio) !bool {
         else => return error.Flush,
     }
     _ = try posix.poll(&fds, input.limitWait(timeout));
-    if (fds[1].revents != 0) return true;
+    if (fds[1].revents != 0) return .{ .stop = true };
     input.checkChild(fds[2].revents);
     if (fds[0].revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL) != 0) return error.Disconnected;
     if (fds[0].revents & posix.POLL.IN != 0) {
         prepared = false;
         if (display.readEvents() != .SUCCESS) return error.Dispatch;
     }
-    return false;
+    if (fds[5].revents != 0) try status.flush();
+    if (fds[4].revents & (posix.POLL.NVAL | posix.POLL.ERR) != 0) return error.InvalidControlInput;
+    return .{
+        .readable = fds[4].revents & posix.POLL.IN != 0,
+        .hangup = fds[4].revents & posix.POLL.HUP != 0,
+    };
 }
-pub fn run(opts: Options, library: pm.Library, input: *Audio, status: *Status) !void {
+
+const Control = struct {
+    reader: protocol.Reader = .{},
+    chunk: [protocol.read_size]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+    preset: ?gl.Preset = null,
+    cursor: usize = 0,
+    next_switch: ?u64 = null,
+    input_closed: bool = false,
+    eof: bool = false,
+    drain_until: ?u64 = null,
+    const drain_grace = 2 * std.time.ns_per_s;
+
+    fn resetTimer(self: *Control, opts: Options, now: u64) void {
+        self.next_switch = now +| @as(u64, @intFromFloat(opts.preset_duration * std.time.ns_per_s));
+    }
+
+    fn deinit(self: *Control) void {
+        if (self.preset) |old| if (old == .mashup) alloc.free(old.mashup);
+    }
+
+    fn switchTo(self: *Control, preset: gl.Preset, env: *Registry, r: gl.Egl) !void {
+        for (env.outputs.items, 0..) |o, i| {
+            const scene = o.switchable() orelse continue;
+            errdefer for (env.outputs.items[0..i]) |earlier| {
+                const switched = earlier.switchable() orelse continue;
+                restore(earlier, switched, r) catch |err| {
+                    std.log.err("cannot restore preset on output {s}: {s}; reopening layer", .{ earlier.name orelse "(unnamed)", @errorName(err) });
+                    earlier.closed = true;
+                };
+            };
+            try r.current(o.egl);
+            try scene.loadPreset(preset, true);
+        }
+        for (env.outputs.items) |o| if (o.switchable()) |scene| {
+            scene.preset = preset;
+        };
+        self.deinit();
+        self.preset = preset;
+        if (preset == .playlist) self.cursor = preset.playlist;
+    }
+
+    fn restore(o: *Output, scene: *gl.Scene, r: gl.Egl) !void {
+        try r.current(o.egl);
+        // No frame has been drawn since the tentative switch. Cancel it
+        // immediately so projectM never blends the rejected preset on screen.
+        try scene.loadPreset(scene.preset.?, false);
+    }
+
+    fn command(self: *Control, line: protocol.Line, opts: *Options, library: pm.Library, env: *Registry, r: gl.Egl, now: u64) !void {
+        const cmd = try protocol.parse(line, .{ .settings = opts.fx, .beat = opts.beat_sensitivity });
+        switch (cmd) {
+            .fx => |fx| {
+                opts.fx = fx.settings;
+                opts.beat_sensitivity = fx.beat;
+                for (env.outputs.items) |o| if (o.scene) |*scene| scene.setFx(fx.settings, fx.beat);
+            },
+            .next, .prev => {
+                if (!library.playlist) return error.NoPlaylist;
+                const len = library.paths.len;
+                const index = if (cmd == .next) (self.cursor + 1) % len else (self.cursor + len - 1) % len;
+                try self.switchTo(.{ .playlist = index }, env, r);
+                self.resetTimer(opts.*, now);
+            },
+            .mashup => |seed| {
+                const data = try library.roll(alloc, opts.mashup_dir, seed);
+                errdefer alloc.free(data);
+                try self.switchTo(.{ .mashup = data }, env, r);
+                self.resetTimer(opts.*, now);
+            },
+        }
+    }
+
+    fn buffered(self: Control) bool {
+        return self.start != self.end;
+    }
+
+    fn drainExpired(self: *Control, blocked: bool, now: u64) bool {
+        if (!self.input_closed or !blocked) {
+            self.drain_until = null;
+            return false;
+        }
+        const until = self.drain_until orelse now +| drain_grace;
+        self.drain_until = until;
+        return now >= until;
+    }
+
+    fn receive(self: *Control, opts: *Options, library: pm.Library, env: *Registry, r: gl.Egl, status: *Status, event: Wait, now: u64) !bool {
+        // POLLHUP means the writer closed, not that the kernel input queue is
+        // empty. Keep draining commands and replies in order, but don't let
+        // a supervisor that never reads its status pipe prevent shutdown.
+        self.input_closed = self.input_closed or event.hangup;
+        if (self.eof) return !status.blocked();
+        if (!self.buffered()) {
+            if (!event.readable and !self.input_closed) return false;
+            const size = posix.read(posix.STDIN_FILENO, &self.chunk) catch |err| switch (err) {
+                error.WouldBlock => return false,
+                else => return err,
+            };
+            self.start = 0;
+            self.end = size;
+            if (size == 0) {
+                self.input_closed = true;
+                self.eof = true;
+                return !status.blocked();
+            }
+        }
+        if (status.blocked()) return false;
+        // At most one command per loop; a burst of expensive splices cannot
+        // starve the regular Wayland dispatch and audio/render work.
+        while (self.start < self.end) {
+            const byte = self.chunk[self.start];
+            self.start += 1;
+            if (self.reader.push(byte)) |line| {
+                if (line.sequence()) |seq| {
+                    try status.reply(seq, self.command(line, opts, library, env, r, now));
+                    try status.flush();
+                }
+                break;
+            }
+        }
+        return false;
+    }
+};
+
+fn nonblock(fd: i32) !usize {
+    const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
+    _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
+    return flags;
+}
+
+pub fn run(original_opts: Options, library: pm.Library, input: *Audio, status: *Status) !void {
+    var opts = original_opts;
+    var replies: Replies = .{};
+    var control: Control = .{};
+    defer control.deinit();
+    const status_fd = if (opts.live_control) opts.status_fd else null;
+    const in_flags = if (opts.live_control) try nonblock(posix.STDIN_FILENO) else 0;
+    defer if (opts.live_control) {
+        _ = posix.fcntl(posix.STDIN_FILENO, posix.F.SETFL, in_flags) catch {};
+    };
+    const status_flags = if (status_fd) |fd| try nonblock(fd) else 0;
+    defer if (status_fd) |fd| {
+        _ = posix.fcntl(fd, posix.F.SETFL, status_flags) catch {};
+    };
+    if (opts.live_control) status.replies = &replies;
+    defer status.replies = null;
     const display = try wl.Display.connect(null);
     defer display.disconnect();
     const r = try gl.Egl.init(@ptrCast(display));
@@ -407,6 +625,16 @@ pub fn run(opts: Options, library: pm.Library, input: *Audio, status: *Status) !
         var active = false;
         var frame: ?AudioFrame = null;
         try env.reconcile(r, now);
+        if (opts.live_control and library.playlist and library.paths.len > 1 and
+            control.next_switch != null and now >= control.next_switch.? and env.selection(opts).selected)
+        {
+            control.resetTimer(opts, now);
+            for (1..library.paths.len + 1) |step| {
+                const candidate = (control.cursor + step) % library.paths.len;
+                control.switchTo(.{ .playlist = candidate }, &env, r) catch continue;
+                break;
+            } else std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
+        }
         var retry: ?u64 = null;
         var new_commit = false;
         for (env.outputs.items) |o| {
@@ -423,7 +651,14 @@ pub fn run(opts: Options, library: pm.Library, input: *Audio, status: *Status) !
             active = true;
             if (o.dirty or tick) {
                 if (frame == null) frame = input.frame(opts.fps, now);
-                try o.render(r, opts, library, frame.?, now);
+                try o.render(r, opts, library, frame.?, now, control.preset);
+                if (opts.live_control and library.playlist and control.preset == null) {
+                    // Keep the initial fallback selection (e.g. if a catalog
+                    // entry vanished before its first load) on all outputs.
+                    control.preset = o.scene.?.preset.?;
+                    control.cursor = control.preset.?.playlist;
+                    control.resetTimer(opts, now);
+                }
                 if (opts.status_fd != null and !o.committed) {
                     // EGL has swapped the buffer, unlike the empty commit in open().
                     o.surface.?.commit();
@@ -442,11 +677,33 @@ pub fn run(opts: Options, library: pm.Library, input: *Audio, status: *Status) !
         // snapshot from before those events or from a withdrawn layer.
         const state = env.selection(opts);
         try status.update(state.selected, state.all_committed, input);
+        try status.flush();
+        if (opts.live_control and control.drainExpired(status.blocked(), timer.read())) break;
         if (new_commit) continue;
-        const wake = if (active and deadline != null) @min(retry orelse deadline.?, deadline.?) else retry;
+        var wake = if (active and deadline != null) @min(retry orelse deadline.?, deadline.?) else retry;
+        if (control.drain_until) |until| wake = @min(wake orelse until, until);
         const timeout: i32 = if (wake) |when| @intCast(@max(1, (when -| timer.read() + 999999) / 1000000)) else -1;
-        if (try wait(display, status.signal, timeout, input)) break;
+        const immediate = opts.live_control and (control.buffered() or control.input_closed) and !status.blocked();
+        // Once seen, hangup is sticky; polling that fd again would spin while
+        // waiting for the status pipe. receive() reads it directly when able.
+        const event = try wait(display, status, if (immediate) 0 else timeout, input, opts.live_control and !control.input_closed, control.buffered());
+        if (event.stop) break;
+        if (opts.live_control and try control.receive(&opts, library, &env, r, status, event, timer.read())) break;
     }
+}
+
+test "control EOF timeout bounds status stalls, not command execution time" {
+    var control: Control = .{};
+    const grace = Control.drain_grace;
+    try std.testing.expect(!control.drainExpired(true, 0));
+    try std.testing.expectEqual(@as(?u64, null), control.drain_until);
+    control.input_closed = true;
+    try std.testing.expect(!control.drainExpired(false, grace * 2));
+    try std.testing.expect(!control.drainExpired(true, grace * 3));
+    try std.testing.expect(!control.drainExpired(true, grace * 4 - 1));
+    try std.testing.expect(!control.drainExpired(false, grace * 4));
+    try std.testing.expect(!control.drainExpired(true, grace * 5));
+    try std.testing.expect(control.drainExpired(true, grace * 6));
 }
 
 const Seat = struct {

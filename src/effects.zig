@@ -10,8 +10,31 @@ pub const Settings = struct {
     saturation: f32 = 1,
     brightness: f32 = 1,
     bloom: f32 = 0,
+    vignette: f32 = 0,
+    chromatic: f32 = 0,
     mirror: Mirror = .off,
 };
+
+pub fn bounded(comptime T: type, s: []const u8, min: T, max: T) !T {
+    const n = try std.fmt.parseFloat(T, s);
+    if (!std.math.isFinite(n) or n < min or n > max) return error.OutOfRange;
+    return n;
+}
+
+pub fn parseSectors(value: []const u8) !i32 {
+    return switch (try std.fmt.parseInt(u32, value, 10)) {
+        1, 2, 4, 6 => |n| @intCast(n),
+        else => error.InvalidKaleidoscope,
+    };
+}
+
+pub fn hue(value: []const u8) !f32 {
+    return @mod(try bounded(f32, value, -std.math.floatMax(f32), std.math.floatMax(f32)), 360);
+}
+
+pub fn beat(value: []const u8) !f32 {
+    return bounded(f32, value, 0, std.math.floatMax(f32));
+}
 
 // Reference math for the corresponding GLSL kernels; runtime tests exercise the shaders.
 fn blendChannel(mode: Blend, a: f32, b: f32, weight: f32) f32 {
