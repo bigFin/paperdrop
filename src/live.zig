@@ -558,6 +558,10 @@ const Control = struct {
                 opts.beat_sensitivity = fx.beat;
                 for (env.outputs.items) |o| if (o.scene) |*scene| scene.setFx(fx.settings, fx.beat);
             },
+            .blend => |mode| {
+                opts.fx.blend = mode;
+                for (env.outputs.items) |o| if (o.scene) |*scene| scene.setBlend(mode);
+            },
             .next, .prev => {
                 if (!library.playlist) return error.NoPlaylist;
                 const len = library.paths.len;

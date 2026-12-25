@@ -1,0 +1,75 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: antimatter warp reaction column with converging constriction rings.
+
+[preset00]
+preset_name=39-warp-core
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.958
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.68
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.94
+fWarpScale=1.28
+fZoomExponent=1.0
+zoom=1.015
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.048
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.22
+wavecode_0_g=0.88
+wavecode_0_b=1.0
+shapecode_0_enabled=1
+shapecode_0_sides=32
+shapecode_0_additive=1
+shapecode_0_rad=0.082
+shapecode_0_r=1.0
+shapecode_0_g=0.36
+shapecode_0_b=0.82
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.18 + 0.25*min(bass_att,2);
+wave_0_per_point1=t = sample*6.283185; x = 0.5 + (0.16+0.04*value1)*cos(t); y = 0.5 + (0.09+0.04*value2)*sin(t);
+shape_0_per_frame1=x = 0.5; y = 0.5; rad = 0.068 + 0.042*min(bass_att,2); a = 0.24;
+per_frame_1=zoom = 1.015 + 0.020*min(bass_att,2);
+per_frame_2=rot = 0.003*sin(time*0.48);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  ret = GetMain(uv - float2(p.x*0.018, -p.y*0.012)*(1.0 + 0.8*saturate(bass_att)));
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*1.25;
+comp_5=`  float blast = saturate(bass_att*0.60 + mid_att*0.26);
+comp_6=`  float pinch = 0.085 + 0.52*p.y*p.y + 0.022*blast;
+comp_7=`  float column = 1.0 - smoothstep(pinch*0.25, pinch + 0.04, abs(p.x));
+comp_8=`  float coilPhase = abs(p.y)*9.5 + t*1.9 - 1.8*sqrt(p.x*p.x + 0.004);
+comp_9=`  float coils = pow(0.5 + 0.5*cos(coilPhase*6.283185), 8.0)*column;
+comp_10=`  float chamber = exp(-22.0*length(p*float2(1.0, 1.4)));
+comp_11=`  float ribs = pow(0.5 + 0.5*cos(p.y*42.0), 10.0)*(1.0 - smoothstep(pinch + 0.02, pinch + 0.14, abs(p.x)))*(1.0 - column);
+comp_12=`  float shock = exp(-34.0*abs(length(p) - 0.24 - 0.14*frac(t*0.45)))*(0.55 + 0.45*blast);
+comp_13=`  float3 cyan = float3(0.14,0.88,1.0);
+comp_14=`  float3 magenta = float3(1.0,0.22,0.76);
+comp_15=`  float3 bg = float3(0.016,0.024,0.068) + float3(0.08,0.18,0.38)*ribs;
+comp_16=`  float3 col = bg + cyan*(column*0.42 + coils*0.95)*(0.85 + 0.42*blast);
+comp_17=`  col += magenta*shock + lerp(magenta, float3(1.0,0.96,0.88), chamber)*chamber*(1.05 + 0.45*blast);
+comp_18=`  ret = col + GetMain(uv)*0.17;
+comp_19=`}

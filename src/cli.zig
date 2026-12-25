@@ -12,7 +12,8 @@ pub const usage =
     \\   --mashup MOTION,OVERLAYS,WARP,COMP | --mashup-dir DIR [--mashup-seed U64] |
     \\   --mashup-seed U64] [--preset-duration SECONDS]
     \\  [--deck-b PATH | --deck-b-bundled FILENAME]
-    \\  [--blend-mode mix|add|screen|multiply|difference|luma-key|wipe|radial-split|beat-crossfade|spiral-wipe]
+    \\  [--blend-mode mix|add|screen|multiply|difference|luma-key|wipe|radial-split|beat-crossfade|spiral-wipe|
+    \\   luma-mask|kaleido-merge|wave-wipe|ring-burst]
     \\  [--blend-weight 0..1] [--kaleidoscope 1|2|4|6] [--hue-shift DEGREES]
     \\  [--bloom 0..1] [--vignette 0..1] [--chromatic 0..1] [--mirror off|horizontal|vertical|quad]
     \\  [--saturation 0..2] [--brightness 0..2] [--beat-sensitivity FLOAT]
@@ -324,9 +325,12 @@ test "CLI accepts stand-alone mashup seeds and rejects competing Deck A sources"
 }
 
 test "CLI accepts all blend and mirror values and bounds bloom" {
+    try std.testing.expectEqual(@as(usize, 14), std.enums.values(effects.Blend).len);
     for (std.enums.values(effects.Blend)) |mode| {
         try std.testing.expectEqual(mode, (try Options.parse(&.{ "--blend-mode", @tagName(mode) })).fx.blend);
+        try std.testing.expect(std.mem.indexOf(u8, usage, @tagName(mode)) != null);
     }
+    try std.testing.expectError(error.InvalidBlendMode, Options.parse(&.{ "--blend-mode", "overlay" }));
     for (std.enums.values(effects.Mirror)) |mirror| {
         try std.testing.expectEqual(mirror, (try Options.parse(&.{ "--mirror", @tagName(mirror) })).fx.mirror);
     }

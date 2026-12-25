@@ -329,6 +329,10 @@ pub const Scene = struct {
         }
     }
 
+    pub fn setBlend(self: *Scene, mode: effects.Blend) void {
+        self.opts.fx.blend = mode;
+    }
+
     // Loading and recording are separate so the caller can load every live
     // output before committing the new selection on any of them.
     pub fn loadPreset(self: *Scene, preset: Preset, smooth: bool) !void {
@@ -504,4 +508,13 @@ test "RGBA readback flip swaps rows without moving pixels or the middle row" {
     var row: [4]u8 = undefined;
     flipRgba(.{ .w = 1, .h = 3 }, &pixels, &row);
     try std.testing.expectEqualSlices(u8, &.{ 9, 10, 11, 12, 5, 6, 7, 8, 1, 2, 3, 4 }, &pixels);
+}
+
+test "embedded compositor fragment shader covers all 14 blend mode ordinals" {
+    const shader = @embedFile("compositor.frag.glsl");
+    try std.testing.expectEqual(@as(usize, 14), std.meta.fields(effects.Blend).len);
+    inline for (1..std.meta.fields(effects.Blend).len) |ordinal| {
+        const needle = std.fmt.comptimePrint("mode == {d}", .{ordinal});
+        try std.testing.expect(std.mem.indexOf(u8, shader, needle) != null);
+    }
 }

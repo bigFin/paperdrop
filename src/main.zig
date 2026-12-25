@@ -323,6 +323,7 @@ test "offline timing has gapless fractional-rate PCM chunks and whole-frame dura
 test {
     _ = @import("mashup.zig");
     _ = @import("cli.zig");
+    _ = @import("compositor.zig");
     _ = @import("audio.zig");
     _ = @import("beat_clock.zig");
     _ = @import("effects.zig");

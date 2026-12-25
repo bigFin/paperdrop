@@ -1,0 +1,77 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: pelagic sea-fan polyps, undulating tentacles, and luciferin plankton.
+
+[preset00]
+preset_name=35-bioluminescent-reef
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.960
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.74
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.70
+fWarpScale=1.30
+fZoomExponent=1.0
+zoom=1.009
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.052
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.16
+wavecode_0_g=0.98
+wavecode_0_b=0.86
+shapecode_0_enabled=1
+shapecode_0_sides=28
+shapecode_0_additive=1
+shapecode_0_rad=0.076
+shapecode_0_r=0.86
+shapecode_0_g=0.28
+shapecode_0_b=0.98
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.16 + 0.22*min(treb_att,2);
+wave_0_per_point1=t = sample*6.283185; x = 0.5 + (0.25+0.05*sin(5*t-time)+0.04*value1)*cos(t); y = 0.5 + (0.25+0.05*cos(5*t+time)+0.04*value2)*sin(t);
+shape_0_per_frame1=x = 0.5 + 0.15*sin(time*0.48); y = 0.44 + 0.08*cos(time*0.36); rad = 0.062 + 0.034*min(mid_att,2); a = 0.20;
+per_frame_1=zoom = 1.009 + 0.013*min(bass_att,2);
+per_frame_2=rot = 0.004*cos(time*0.43);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  float2 drift = float2(0.006*sin(p.y*13.0 + time*1.1), 0.006*cos(p.x*11.0 - time*0.9));
+warp_5=`  ret = GetMain(uv + drift - p*(0.009 + 0.008*saturate(bass_att)));
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.80;
+comp_5=`  float glow = saturate(bass_att*0.48 + mid_att*0.34);
+comp_6=`  float2 bellP = p - float2(0.06*sin(t*0.6), -0.10 + 0.04*cos(t*0.8));
+comp_7=`  float bellR = length(bellP*float2(1.0, 1.35));
+comp_8=`  float bellAngle = atan2(bellP.y, bellP.x + 0.00001);
+comp_9=`  float dome = exp(-42.0*abs(bellR - 0.22 - 0.025*cos(8.0*bellAngle + t*1.5)))*(1.0 - smoothstep(-0.04, 0.10, bellP.y));
+comp_10=`  float fronds = pow(0.5 + 0.5*sin(18.0*(p.x - 0.07*sin(5.5*p.y - t*1.6)) + 3.0*sin(4.0*p.y + t)), 8.0);
+comp_11=`  float trailMask = smoothstep(-0.08, 0.45, p.y)*exp(-4.2*abs(p.x - 0.06*sin(t*0.6)));
+comp_12=`  float fan = pow(0.5 + 0.5*cos(16.0*atan2(p.y - 0.48, p.x + 0.32) + 14.0*length(p - float2(-0.32, 0.48)) - t), 6.0)*exp(-2.8*length(p - float2(-0.32, 0.48)));
+comp_13=`  float2 grid = p*11.0 + float2(sin(t*0.4), -t*0.55);
+comp_14=`  float seed = frac(sin(dot(floor(grid), float2(19.31, 73.17)))*41593.7);
+comp_15=`  float spark = exp(-28.0*length(frac(grid) - 0.5))*step(0.72, seed);
+comp_16=`  float3 ocean = lerp(float3(0.010,0.036,0.095), float3(0.022,0.12,0.20), saturate(0.55 - p.y));
+comp_17=`  float3 col = ocean + float3(0.14,0.98,0.88)*(dome*1.15 + fronds*trailMask*0.75)*(0.82 + 0.44*glow);
+comp_18=`  col += float3(0.88,0.26,0.98)*(fan*0.85 + dome*0.45) + float3(0.52,1.0,0.74)*spark*(0.75 + 0.45*glow);
+comp_19=`  ret = col + GetMain(uv)*0.17;
+comp_20=`}

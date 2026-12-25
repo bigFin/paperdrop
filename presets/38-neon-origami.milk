@@ -1,0 +1,80 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: crisp folded geometric origami facets with neon crease lines.
+
+[preset00]
+preset_name=38-neon-origami
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.955
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.64
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.78
+fWarpScale=1.20
+fZoomExponent=1.0
+zoom=1.013
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.038
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.18
+wavecode_0_g=0.96
+wavecode_0_b=1.0
+shapecode_0_enabled=1
+shapecode_0_sides=6
+shapecode_0_additive=1
+shapecode_0_rad=0.09
+shapecode_0_r=1.0
+shapecode_0_g=0.26
+shapecode_0_b=0.74
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.17 + 0.23*min(treb_att,2);
+wave_0_per_point1=t = sample*6.283185; r = 0.22 + 0.06*abs(cos(4*t)); x = 0.5 + (r+0.04*value1)*cos(t+time*0.3); y = 0.5 + (r+0.04*value2)*sin(t+time*0.3);
+shape_0_per_frame1=x = 0.5; y = 0.5; rad = 0.072 + 0.036*min(mid_att,2); a = 0.22;
+per_frame_1=zoom = 1.013 + 0.016*min(bass_att,2);
+per_frame_2=rot = 0.008*sin(time*0.54);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  ret = GetMain(uv - p*(0.014 + 0.009*saturate(bass_att)));
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.64;
+comp_5=`  float snap = saturate(bass_att*0.52 + treb_att*0.34);
+comp_6=`  float2 q = abs(p);
+comp_7=`  q = q.x < q.y ? q.yx : q;
+comp_8=`  float2 f1 = float2(0.24 + 0.05*sin(t), 0.14 + 0.04*cos(t*1.2));
+comp_9=`  q = abs(q - f1);
+comp_10=`  q = q.x < q.y ? q.yx : q;
+comp_11=`  float2 f2 = float2(0.13 + 0.03*cos(t*0.9), 0.08 + 0.03*sin(t*1.1));
+comp_12=`  q = abs(q - f2);
+comp_13=`  float crease1 = exp(-58.0*min(q.x, q.y));
+comp_14=`  float crease2 = exp(-52.0*abs(q.x - q.y));
+comp_15=`  float facetShade = saturate(0.32 + 2.4*(q.x - 0.4*q.y));
+comp_16=`  float3 paperA = float3(0.12,0.22,0.52);
+comp_17=`  float3 paperB = float3(0.56,0.12,0.58);
+comp_18=`  float3 plane = lerp(paperA, paperB, saturate(q.y*4.5))*facetShade;
+comp_19=`  float3 col = float3(0.022,0.018,0.054) + plane*(0.88 + 0.36*snap);
+comp_20=`  col += float3(0.12,0.96,1.0)*crease1*(0.85 + 0.45*snap);
+comp_21=`  col += float3(1.0,0.34,0.78)*crease2*(0.78 + 0.42*snap);
+comp_22=`  col += float3(1.0,0.84,0.32)*exp(-15.0*length(p))*0.65;
+comp_23=`  ret = col + GetMain(uv)*0.16;
+comp_24=`}

@@ -47,7 +47,7 @@ pub const Fx = struct {
     beat: f32,
 };
 
-pub const Command = union(enum) { fx: Fx, next, prev, mashup: u64, preset: []const u8, deck_b: ?[]const u8 };
+pub const Command = union(enum) { fx: Fx, blend: effects.Blend, next, prev, mashup: u64, preset: []const u8, deck_b: ?[]const u8 };
 const Key = enum { blend, weight, kaleido, mirror, bloom, vignette, chromatic, hue, sat, bright, beat };
 
 fn decimal(s: []const u8) bool {
@@ -107,6 +107,11 @@ pub fn parse(line: Line, current: Fx) !Command {
             }
         }
         return .{ .fx = fx };
+    }
+    if (std.mem.eql(u8, verb, "BLEND")) {
+        const name = words.next() orelse return error.InvalidBlendMode;
+        if (words.next() != null) return error.ExtraArguments;
+        return .{ .blend = std.meta.stringToEnum(effects.Blend, name) orelse return error.InvalidBlendMode };
     }
     if (std.mem.eql(u8, verb, "MASHUP")) {
         const seed = words.next() orelse return error.InvalidSeed;
@@ -184,4 +189,23 @@ test "control framing accepts exactly 4096 bytes, drains oversize lines and reco
     try std.testing.expectError(error.LineTooLong, parse(rejected, initial));
     for ("NEXT 13") |ch| try std.testing.expect(reader.push(ch) == null);
     try std.testing.expect((try parse(reader.push('\n').?, initial)) == .next);
+}
+
+test "control parses BLEND for all 14 modes and enforces framing, UTF-8, control-char, and arity validation" {
+    for (std.enums.values(effects.Blend)) |mode| {
+        var buf: [96]u8 = undefined;
+        const line: Line = .{ .text = try std.fmt.bufPrint(&buf, "BLEND +07 {s}\r", .{@tagName(mode)}) };
+        try std.testing.expectEqualStrings("+07", line.sequence().?);
+        try std.testing.expectEqual(mode, (try parse(line, initial)).blend);
+    }
+    for ([_][]const u8{ "BLEND 1", "BLEND 1 ", "BLEND 1 unknown", "BLEND 1 MIX", "BLEND 1 luma_mask" }) |bad| {
+        try std.testing.expectError(error.InvalidBlendMode, parse(.{ .text = bad }, initial));
+    }
+    try std.testing.expectError(error.ExtraArguments, parse(.{ .text = "BLEND 1 screen mix" }, initial));
+    try std.testing.expectError(error.ExtraArguments, parse(.{ .text = "BLEND 1 bogus extra" }, initial));
+    try std.testing.expectError(error.InvalidSequence, parse(.{ .text = "BLEND abc screen" }, initial));
+    try std.testing.expectError(error.InvalidUtf8, parse(.{ .text = "BLEND 2 \xff" }, initial));
+    try std.testing.expectError(error.InvalidCharacter, parse(.{ .text = "BLEND 2 \x07screen" }, initial));
+    try std.testing.expectError(error.InvalidCharacter, parse(.{ .text = "BLEND 2\r screen" }, initial));
+    try std.testing.expectError(error.LineTooLong, parse(.{ .text = "BLEND 2 screen", .overflow = true }, initial));
 }

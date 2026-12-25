@@ -76,6 +76,35 @@ vec3 blend(vec3 a, vec3 b, vec2 st) {
         float dist = abs(fract(sweep - center + 0.5) - 0.5);
         return mix(a, b, 1.0 - smoothstep(center - edge, center + edge, dist));
     }
+    if (mode == 10) return mix(a, b, weight * (1.0 - smoothstep(0.15, 0.75, dot(a, luma))));
+    if (mode == 11) {
+        if (weight == 1.0) return b;
+        vec2 p = (st - 0.5) * vec2(aspect, 1.0);
+        float r = length(p);
+        float angle = r > 0.0 ? atan(p.y, p.x) : 0.0;
+        float tri = abs(fract(6.0 * angle / tau) - 0.5) * 2.0;
+        float edge = clamp((12.0 / tau) * pixelSize.y / max(r, pixelSize.y), 0.002, 0.08);
+        return mix(a, b, 1.0 - smoothstep(weight - edge, weight + edge, tri));
+    }
+    if (mode == 12) {
+        if (weight == 1.0) return b;
+        float amp = (0.10 + 0.05 * uAudioEnergy) * 4.0 * weight * (1.0 - weight);
+        float boundary = weight + amp * sin(tau * (2.5 * st.y - 0.9 * uTime));
+        float edge = max(pixelSize.x * 2.5, 0.008);
+        return mix(a, b, 1.0 - smoothstep(boundary - edge, boundary + edge, st.x));
+    }
+    if (mode == 13) {
+        if (weight == 1.0) return b;
+        vec2 p = (st - 0.5) * vec2(aspect, 1.0);
+        float r = length(p);
+        float corner = 0.5 * length(vec2(aspect, 1.0));
+        float pulse = max(uAudioEnergy, uBeatClockWeight * uBeatClockMix);
+        float phase = 5.0 * (r / corner) - 0.45 * uTime - 0.65 * pulse;
+        float tri = abs(fract(phase) - 0.5) * 2.0;
+        float fill = clamp(weight + 0.18 * pulse * 4.0 * weight * (1.0 - weight), 0.0, 1.0);
+        float edge = clamp(10.0 * pixelSize.y / corner, 0.004, 0.05);
+        return mix(a, b, 1.0 - smoothstep(fill - edge, fill + edge, tri));
+    }
     return mix(a, b, weight);
 }
 

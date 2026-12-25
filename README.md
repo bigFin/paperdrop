@@ -52,7 +52,7 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   two seconds, the clock fades smoothly over 250 ms back to silence or live
   audio. `--beat-clock` cannot be combined with `--render-frames`,
   `--test-beat`, or `--export-mashup`.
-- The 32 bundled starters are original GPL-3.0-only presets. Paperdrop looks
+- The 40 bundled starters are original GPL-3.0-only presets. Paperdrop looks
   in `PAPERDROP_PRESETS_DIR` if set, otherwise in `../share/paperdrop/presets`
   relative to the executable, then in `./presets`. `--list-bundled-presets`
   must be used alone. It prints the selectable `.milk` basenames in sorted
@@ -73,11 +73,20 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   Add `--export-mashup PATH` to save the splice as a `.milk` file without
   starting graphics or audio. It atomically replaces a regular file and
   rejects directories, symlinks, and special files.
-- Blend weight defaults to 0.5 with Deck B, otherwise 0. In `radial-split`,
-  Deck A is inside a circle that shrinks as weight moves toward Deck B.
-  `beat-crossfade` uses PCM energy to animate the mix, locks to exact bar and
-  beat downbeats when `--beat-clock` is active, and uses the weight alone when
-  silent. `spiral-wipe` sweeps an animated spiral across the frame.
+- `--blend-mode` selects one of 14 dual-deck modes: `mix`, `add`, `screen`,
+  `multiply`, `difference`, `luma-key`, `wipe`, `radial-split`,
+  `beat-crossfade`, `spiral-wipe`, `luma-mask`, `kaleido-merge`, `wave-wipe`,
+  or `ring-burst`. Blend weight defaults to 0.5 with Deck B, otherwise 0.
+  `luma-key` keys Deck B by its own highlights, while `luma-mask` keys Deck B
+  cleanly through Deck A's dark regions while keeping Deck A's luminous
+  foreground on top. In `radial-split`, Deck A is inside a circle that shrinks
+  as weight moves toward Deck B. `beat-crossfade` uses PCM energy to animate
+  the mix, locks to exact bar and beat downbeats when `--beat-clock` is active,
+  and uses the weight alone when silent. `spiral-wipe` sweeps an animated
+  spiral across the frame, `kaleido-merge` alternates Deck A and Deck B across
+  symmetric angular kaleidoscope wedges, `wave-wipe` separates the decks along
+  a smooth sinusoidal traveling wave boundary, and `ring-burst` alternates the
+  decks across concentric beat-pulsing radial rings.
   Use `--mirror horizontal|vertical|quad` to fold the image across one or both
   axes and `--bloom 0..1` to add glow around highlights. Use `--vignette 0..1`
   to darken the edges and `--chromatic 0..1` for beat-sensitive color separation.
@@ -141,6 +150,7 @@ blocked for two seconds during that drain, Paperdrop exits anyway.
 | Command | Effect |
 | --- | --- |
 | `FX 1 bloom=0.7 mirror=quad` | Update only the named controls. The keys are `blend`, `weight`, `kaleido`, `mirror`, `bloom`, `vignette`, `chromatic`, `hue`, `sat`, `bright`, and `beat`. Values use the same ranges and modes as the corresponding flags. An invalid update changes nothing. |
+| `BLEND 5 kaleido-merge` | Hot-swap the dual-deck blend mode (`mix`, `add`, `screen`, `multiply`, `difference`, `luma-key`, `wipe`, `radial-split`, `beat-crossfade`, `spiral-wipe`, `luma-mask`, `kaleido-merge`, `wave-wipe`, or `ring-burst`) in place without restarting decks, surfaces, or audio, keeping the current blend weight and post-FX. |
 | `NEXT 2` / `PREV 3` | Soft-switch Deck A around the active playlist. A single selected preset or startup mashup returns `NoPlaylist`. |
 | `MASHUP 4 99` | Soft-switch Deck A to a four-way splice from the pinned bundled catalog or the active `--mashup-dir`, seeded with an unsigned 64-bit decimal. This keeps the playlist position if one is active. |
 | `PRESET 10 23-golden-spiral.milk` | Soft-switch Deck A to a basename from the pinned bundled catalog. If that catalog is the active playlist, the new preset becomes the playlist position. |

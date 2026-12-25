@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const std = @import("std");
-pub const Blend = enum(i32) { mix, add, screen, multiply, difference, @"luma-key", wipe, @"radial-split", @"beat-crossfade", @"spiral-wipe" };
+pub const Blend = enum(i32) {
+    mix,
+    add,
+    screen,
+    multiply,
+    difference,
+    @"luma-key",
+    wipe,
+    @"radial-split",
+    @"beat-crossfade",
+    @"spiral-wipe",
+    @"luma-mask",
+    @"kaleido-merge",
+    @"wave-wipe",
+    @"ring-burst",
+};
 pub const Mirror = enum(i32) { off, horizontal, vertical, quad };
 pub const Settings = struct {
     blend: Blend = .mix,
@@ -44,7 +59,16 @@ fn blendChannel(mode: Blend, a: f32, b: f32, weight: f32) f32 {
         .screen => a + b - a * b,
         .multiply => a * b,
         .difference => @abs(a - b),
-        .@"luma-key", .wipe, .@"radial-split", .@"beat-crossfade", .@"spiral-wipe" => unreachable,
+        .@"luma-key",
+        .wipe,
+        .@"radial-split",
+        .@"beat-crossfade",
+        .@"spiral-wipe",
+        .@"luma-mask",
+        .@"kaleido-merge",
+        .@"wave-wipe",
+        .@"ring-burst",
+        => unreachable,
     };
     return std.math.clamp(a + weight * (result - a), 0, 1);
 }
@@ -53,9 +77,14 @@ test "compositor enum ordinals match the shader protocol and new effects are opt
     inline for (std.meta.fields(Blend), 0..) |field, i| {
         try std.testing.expectEqual(i, field.value);
     }
+    try std.testing.expectEqual(@as(usize, 14), std.meta.fields(Blend).len);
     try std.testing.expectEqual(@as(i32, 7), @intFromEnum(Blend.@"radial-split"));
     try std.testing.expectEqual(@as(i32, 8), @intFromEnum(Blend.@"beat-crossfade"));
     try std.testing.expectEqual(@as(i32, 9), @intFromEnum(Blend.@"spiral-wipe"));
+    try std.testing.expectEqual(@as(i32, 10), @intFromEnum(Blend.@"luma-mask"));
+    try std.testing.expectEqual(@as(i32, 11), @intFromEnum(Blend.@"kaleido-merge"));
+    try std.testing.expectEqual(@as(i32, 12), @intFromEnum(Blend.@"wave-wipe"));
+    try std.testing.expectEqual(@as(i32, 13), @intFromEnum(Blend.@"ring-burst"));
     try std.testing.expectEqual(@as(i32, 0), @intFromEnum(Mirror.off));
     try std.testing.expectEqual(@as(i32, 1), @intFromEnum(Mirror.horizontal));
     try std.testing.expectEqual(@as(i32, 2), @intFromEnum(Mirror.vertical));

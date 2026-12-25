@@ -1,0 +1,79 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: recursive emerald fern fronds and golden-angle phyllotaxis spores.
+
+[preset00]
+preset_name=33-fractal-fern
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.962
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.72
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.74
+fWarpScale=1.26
+fZoomExponent=1.0
+zoom=1.011
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.046
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.46
+wavecode_0_g=0.98
+wavecode_0_b=0.34
+shapecode_0_enabled=1
+shapecode_0_sides=24
+shapecode_0_additive=1
+shapecode_0_rad=0.072
+shapecode_0_r=0.96
+shapecode_0_g=0.84
+shapecode_0_b=0.26
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.16 + 0.22*min(mid_att,2);
+wave_0_per_point1=t = sample*6.283185; r = 0.12 + 0.20*sample; x = 0.5 + (r+0.04*value1)*cos(2.39996*t*4.0+time*0.4); y = 0.5 + (r+0.04*value2)*sin(2.39996*t*4.0+time*0.4);
+shape_0_per_frame1=x = 0.5 + 0.06*sin(time*0.5); y = 0.48; rad = 0.058 + 0.032*min(bass_att,2); a = 0.20;
+per_frame_1=zoom = 1.011 + 0.014*min(bass_att,2);
+per_frame_2=rot = 0.004*sin(time*0.44);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  float sway = 0.006*sin(p.y*12.0 - time*1.1);
+warp_5=`  ret = GetMain(uv - p*(0.011 + 0.008*saturate(bass_att)) + float2(sway, -0.004));
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.72;
+comp_5=`  float pulse = saturate(bass_att*0.50 + mid_att*0.32);
+comp_6=`  float stem = 0.07*sin(p.y*3.4 + t*0.8);
+comp_7=`  float u = abs(p.x - stem);
+comp_8=`  float h = clamp(0.48 - p.y, 0.0, 1.0);
+comp_9=`  float span = 0.44*sin(h*2.8) + 0.04;
+comp_10=`  float pinna = sin(28.0*(p.y + 0.52*u) + t*1.1);
+comp_11=`  float pinnule = cos(84.0*u - 22.0*p.y - t*1.6);
+comp_12=`  float frond = (1.0 - smoothstep(span*0.12, span, u))*pow(0.5 + 0.5*pinna, 2.2)*(0.58 + 0.42*pow(0.5 + 0.5*pinnule, 2.0));
+comp_13=`  float rachis = exp(-54.0*u)*smoothstep(-0.52, 0.46, -p.y);
+comp_14=`  float r = length(p);
+comp_15=`  float theta = atan2(p.y, p.x + 0.00001);
+comp_16=`  float spores = pow(0.5 + 0.5*cos(13.0*theta - 26.0*sqrt(r + 0.01) + t*1.8), 8.0)*exp(-1.8*r);
+comp_17=`  float3 moss = lerp(float3(0.016,0.048,0.028), float3(0.035,0.11,0.065), saturate(0.6 - p.y));
+comp_18=`  float3 leaf = lerp(float3(0.06,0.68,0.32), float3(0.62,0.98,0.22), saturate(u/(span + 0.02)));
+comp_19=`  float3 col = moss + leaf*(frond + rachis*0.75)*(0.82 + 0.42*pulse);
+comp_20=`  col += float3(1.0,0.84,0.28)*spores*(0.56 + 0.44*pulse);
+comp_21=`  ret = col + GetMain(uv)*0.17;
+comp_22=`}

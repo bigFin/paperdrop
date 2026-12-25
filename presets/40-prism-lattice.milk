@@ -1,0 +1,77 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: tri-axial hexagonal crystal lattice dispersing spectral caustics.
+
+[preset00]
+preset_name=40-prism-lattice
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.957
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.68
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.80
+fWarpScale=1.22
+fZoomExponent=1.0
+zoom=1.012
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.042
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.88
+wavecode_0_g=0.96
+wavecode_0_b=1.0
+shapecode_0_enabled=1
+shapecode_0_sides=6
+shapecode_0_additive=1
+shapecode_0_rad=0.084
+shapecode_0_r=0.42
+shapecode_0_g=0.92
+shapecode_0_b=1.0
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.16 + 0.22*min(treb_att,2);
+wave_0_per_point1=t = sample*6.283185; r = 0.26 + 0.04*cos(6*t); x = 0.5 + (r+0.04*value1)*cos(t-time*0.25); y = 0.5 + (r+0.04*value2)*sin(t-time*0.25);
+shape_0_per_frame1=x = 0.5; y = 0.5; rad = 0.070 + 0.034*min(bass_att,2); a = 0.21;
+per_frame_1=zoom = 1.012 + 0.016*min(bass_att,2);
+per_frame_2=rot = 0.006*cos(time*0.42);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  ret = GetMain(uv - p*(0.013 + 0.009*saturate(bass_att)));
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.76;
+comp_5=`  float gleam = saturate(bass_att*0.48 + treb_att*0.36);
+comp_6=`  float e1 = p.x*16.0 + t*0.9;
+comp_7=`  float e2 = (-0.5*p.x + 0.8660254*p.y)*16.0 - t*0.7;
+comp_8=`  float e3 = (-0.5*p.x - 0.8660254*p.y)*16.0 + t*0.5;
+comp_9=`  float disp = 0.45 + 0.25*gleam;
+comp_10=`  float specR = pow(0.5 + 0.5*cos(e1 - disp)*cos(e2 - disp)*cos(e3), 2.0);
+comp_11=`  float specG = pow(0.5 + 0.5*cos(e1)*cos(e2)*cos(e3), 2.0);
+comp_12=`  float specB = pow(0.5 + 0.5*cos(e1 + disp)*cos(e2 + disp)*cos(e3), 2.0);
+comp_13=`  float strut = max(exp(-14.0*abs(sin(e1*0.5))), max(exp(-14.0*abs(sin(e2*0.5))), exp(-14.0*abs(sin(e3*0.5)))));
+comp_14=`  float r = length(p);
+comp_15=`  float beam = pow(0.5 + 0.5*cos(6.0*atan2(p.y, p.x + 0.00001) - 10.0*r + t*1.4), 6.0)*exp(-1.4*r);
+comp_16=`  float3 prism = float3(specR, specG, specB);
+comp_17=`  float3 col = float3(0.020,0.024,0.056) + prism*(0.76 + 0.42*gleam);
+comp_18=`  col += lerp(float3(0.28,0.88,1.0), float3(1.0,0.56,0.92), saturate(p.y + 0.5))*strut*0.34;
+comp_19=`  col += float3(1.0,0.96,0.86)*(beam*0.48 + exp(-14.0*r)*0.55);
+comp_20=`  ret = col + GetMain(uv)*0.16;
+comp_21=`}

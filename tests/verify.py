@@ -23,10 +23,11 @@ from helper_lifecycle import check_helpers, children, state, wait_for
 binary, evidence = map(lambda x: Path(x).resolve(), sys.argv[1:3])
 evidence.mkdir(parents=True, exist_ok=False)
 presets = sorted(Path("presets").glob("*.milk"))
-assert len(presets) == 32, presets
+assert len(presets) == 40, presets
 width, height = 640, 360
 blend_modes = ("mix", "add", "screen", "multiply", "difference", "luma-key", "wipe",
-               "radial-split", "beat-crossfade", "spiral-wipe")
+               "radial-split", "beat-crossfade", "spiral-wipe",
+               "luma-mask", "kaleido-merge", "wave-wipe", "ring-burst")
 
 
 def interrupt(*_):
@@ -273,7 +274,8 @@ def check_blend_math(root):
     # Expected at weight 0.5. Rounding into and out of textures may shift by 1.
     expected = {"mix": (128, 89, 89), "add": (153, 140, 166), "screen": (133, 125, 158),
                 "multiply": (46, 66, 84), "difference": (102, 64, 140)}
-    for mode in (*expected, "luma-key", "wipe", "radial-split", "beat-crossfade"):
+    for mode in (*expected, "luma-key", "wipe", "radial-split", "beat-crossfade",
+                 "luma-mask", "kaleido-merge", "wave-wipe", "ring-burst"):
         path = evidence / f"swatch-{mode}.png"
         weight = "0.65" if mode == "radial-split" else "0.5"
         call([binary, "--preset", a, "--deck-b", b, "--blend-mode", mode,
@@ -298,6 +300,23 @@ def check_blend_math(root):
                 assert matches(pixel(width // 2 + offset), target), (mode, offset)
                 assert matches(pixel(width // 2, height // 2 + offset), target), (mode, offset)
             assert 80 < pixel(width // 2 + 128)[0] < 180, mode
+        elif mode == "luma-mask":
+            assert matches(pixel(width // 2), (104, 93, 109)), (mode, list(pixel(width // 2)))
+        elif mode == "kaleido-merge":
+            assert matches(pixel(width // 4), (51, 102, 153)), (mode, list(pixel(width // 4)))
+            assert matches(pixel(3 * width // 4), (51, 102, 153)), (mode, list(pixel(3 * width // 4)))
+            assert matches(pixel(width // 2, height // 4), (204, 77, 26)), (mode, list(pixel(width // 2, height // 4)))
+            assert matches(pixel(width // 2, 3 * height // 4), (204, 77, 26)), (mode, list(pixel(width // 2, 3 * height // 4)))
+        elif mode == "wave-wipe":
+            assert matches(pixel(width // 4), (204, 77, 26)), (mode, list(pixel(width // 4)))
+            assert matches(pixel(3 * width // 4), (51, 102, 153)), (mode, list(pixel(3 * width // 4)))
+            assert matches(pixel(width // 2, int(height * 0.1)), (204, 77, 26)), (mode, list(pixel(width // 2, int(height * 0.1))))
+            assert matches(pixel(width // 2, int(height * 0.3)), (51, 102, 153)), (mode, list(pixel(width // 2, int(height * 0.3))))
+        elif mode == "ring-burst":
+            assert matches(pixel(width // 2), (51, 102, 153)), (mode, list(pixel(width // 2)))
+            for offset, target in ((37, (204, 77, 26)), (73, (51, 102, 153)), (110, (204, 77, 26))):
+                assert matches(pixel(width // 2 + offset), target), (mode, offset, list(pixel(width // 2 + offset)))
+                assert matches(pixel(width // 2, height // 2 + offset), target), (mode, offset, list(pixel(width // 2, height // 2 + offset)))
         else:
             # B's luma is about 0.39; smoothstep(0.2, 0.8) yields ~0.24.
             target = expected["mix"] if mode == "beat-crossfade" else expected.get(mode, (69, 99, 138))
@@ -391,6 +410,62 @@ def check_post_fx(root):
     return fixture
 
 
+def check_live_blend_rejection(swatches):
+    a, b = swatches
+    fps = 30
+    with client("live-blend", "--live-control", "--output", "HEADLESS-1", "--fps", str(fps),
+                "--preset", a, "--deck-b", b, "--blend-weight", "0.5", control=True) as (app, expect):
+        expect(b"READY")
+
+        def send(command, reply):
+            app.stdin.write(command + b"\n")
+            expect(reply)
+
+        def capture(label):
+            path = evidence / f"live-blend-{label}.png"
+            call(["grim", "-o", "HEADLESS-1", path])
+            return rgb(path)
+
+        def show(label, horizontal, vertical):
+            def displayed():
+                data = capture(label)
+                for x, y, expected in ((width // 4, height // 2, horizontal),
+                                       (width // 2, height // 4, vertical)):
+                    offset = 3 * (y * width + x)
+                    if any(abs(actual - want) > 2 for actual, want in zip(data[offset:offset+3], expected, strict=True)):
+                        return None
+                return data
+
+            return wait_for(displayed, timeout=3)
+
+        show("initial-mix", (128, 89, 89), (128, 89, 89))
+        send(b"BLEND 1 kaleido-merge", b"OK 1")
+        committed = show("committed-kaleido-merge", (51, 102, 153), (204, 77, 26))
+        for command, reply, label in (
+            (b"BLEND 2 invalid-mode", b"ERR 2 InvalidBlendMode", "invalid-mode"),
+            (b"BLEND 3", b"ERR 3 InvalidBlendMode", "missing-mode"),
+            (b"BLEND 4 screen extra", b"ERR 4 ExtraArguments", "extra-argument"),
+        ):
+            send(command, reply)
+            # ERR may arrive before the next draw. Allow several scheduled
+            # frames so the capture doesn't just read the pre-command buffer.
+            time.sleep(6 / fps)
+            assert capture(label) == committed, (command, "changed the rendered frame")
+
+        # The re-created surface must also render the last accepted mode,
+        # rather than passing because an old buffer is still on screen.
+        output("HEADLESS-1", "disable")
+        expect(b"WAITING_FOR_OUTPUT")
+        output("HEADLESS-1", "enable")
+        expect(b"READY")
+        assert show("returned-output", (51, 102, 153), (204, 77, 26)) == committed
+        send(b"BLEND 5 screen", b"OK 5")
+        show("accepted-screen", (133, 125, 158), (133, 125, 158))
+        app.stdin.close()
+        assert app.wait(timeout=8) == 0
+    print("live BLEND: all three rejected commands retained the exact swatch frame; output recovery retained it and valid screen changed it", flush=True)
+
+
 def check_live_control(root):
     replies = []
     frames = []
@@ -482,8 +557,12 @@ while True:
         send(b"DECK_B 11 19-everforest-canopy.milk", b"OK 11")
         send(b"FX 12 blend=beat-crossfade weight=0.5", b"OK 12")
         dual = sample("canopy-crossfade", golden)
+        send(b"BLEND 120 kaleido-merge", b"OK 120")
+        kaleido_blend = sample("canopy-kaleido-merge", dual)
+        send(b"BLEND 121 ring-burst", b"OK 121")
+        ring_blend = sample("canopy-ring-burst", kaleido_blend)
         send(b"DECK_B 13 off", b"OK 13")
-        single = sample("deck-b-off", dual)
+        single = sample("deck-b-off", ring_blend)
         send(b"PRESET 14 ../escape.milk", b"ERR 14 InvalidBundledBasename")
         send(b"DECK_B 15 19-everforest-canopy.milk", b"OK 15")
         send(b"DECK_B 16 24-midnight-rain.milk", b"OK 16")
@@ -492,6 +571,7 @@ while True:
         output("HEADLESS-1", "disable")
         expect(b"WAITING_FOR_OUTPUT")
         send(b"DECK_B 18 22-liquid-mercury.milk", b"OK 18")
+        send(b"BLEND 180 wave-wipe", b"OK 180")
         output("HEADLESS-1", "enable")
         expect(b"READY")
         sample("returned-with-deferred-deck-b", replaced)
@@ -766,7 +846,8 @@ def check_live_preview(root, swatches, fixture):
     a, b = swatches
     small = b"paperdrop-live/1 96 64 rgba8\n"
     dual = [*preview, "--preset", a, "--deck-b", b, "--frames", "6", "--width", "96", "--height", "64"]
-    for mode, args, unique in (("spiral-wipe", [], 6), ("beat-crossfade", [], 1), ("beat-crossfade", ["--test-beat"], 6)):
+    for mode, args, unique in (("spiral-wipe", [], 6), ("wave-wipe", [], 6), ("ring-burst", ["--test-beat"], 6),
+                               ("beat-crossfade", [], 1), ("beat-crossfade", ["--test-beat"], 6)):
         result = call([*dual, "--blend-mode", mode, *args], env=env, capture_output=True)
         assert len(set(decode(result, small, 6, 96*64*4))) == unique, (mode, args)
     print("solid-deck controls: animated spiral, fixed silent crossfade, changing beat crossfade", flush=True)
@@ -1126,8 +1207,8 @@ def exercise(root, linked_dir):
             blend_images[mode] = render("bundled-dual-" + mode, "--bundled-preset", "10-aurora-warp.milk",
                                         "--deck-b-bundled", "07-kaleido-lotus.milk", "--blend-mode", mode,
                                         cwd=root, min_variance=50, min_lit=2000)
-    assert len({hashlib.sha256(data).digest() for data in blend_images.values()}) == len(blend_modes) == 10
-    print("10 blend modes produced 10 distinct nonblank images with zero preset_switch_failed callbacks", flush=True)
+    assert len({hashlib.sha256(data).digest() for data in blend_images.values()}) == len(blend_modes) == 14
+    print("14 blend modes produced 14 distinct nonblank images with zero preset_switch_failed callbacks", flush=True)
     render("black-grade", "--preset", presets[0], "--brightness", "0", blank=True)
     render("mashup", "--mashup", ",".join(map(str, (presets[0], presets[1], presets[2], presets[5]))))
     render("seeded-mashup-dir", "--mashup-dir", "presets", "--mashup-seed", "42")
@@ -1159,6 +1240,7 @@ def exercise(root, linked_dir):
         expect(b"WAITING_FOR_OUTPUT")
         output("HEADLESS-1", "enable")
         expect(b"READY")
+    check_live_blend_rejection(swatches)
     check_live_control(root)
     check_control_eof_drain()
     with client("two-outputs", "--deck-b", presets[1], "--test-beat") as (_, expect):
@@ -1172,7 +1254,7 @@ def exercise(root, linked_dir):
 
     with client("rotation", "--preset-dir", "presets", "--preset-duration", "0.15", "--output", "HEADLESS-1") as (_, expect):
         expect(b"READY")
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + 12
         log = evidence / "rotation.log"
         while True:
             trace = log.read_text()
