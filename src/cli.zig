@@ -10,7 +10,7 @@ pub const usage =
     \\paperdrop [--output NAME] [--fps 1..240] [--screensaver [--dismiss-on-input]]
     \\  [--preset PATH | --bundled-preset FILENAME | --preset-dir DIR |
     \\   --mashup MOTION,OVERLAYS,WARP,COMP | --mashup-dir DIR [--mashup-seed U64] |
-    \\   --mashup-seed U64] [--preset-duration SECONDS]
+    \\   --mashup-seed U64] [--preset-duration SECONDS | --cycle-seconds 5..86400 | --cycle-bars 1..64]
     \\  [--deck-b PATH | --deck-b-bundled FILENAME]
     \\  [--blend-mode mix|add|screen|multiply|difference|luma-key|wipe|radial-split|beat-crossfade|spiral-wipe|
     \\   luma-mask|kaleido-merge|wave-wipe|ring-burst]
@@ -25,11 +25,12 @@ pub const usage =
     \\paperdrop --render-frames WxH [preset and compositor options] [--fps 1..240]
     \\  [--audio-wav PATH | --test-beat] [--duration SECONDS] [--raw-rgba]
     \\  Offline rendering defaults to 60 fps and the WAV duration, if supplied.
-    \\paperdrop --list-bundled-presets
+    \\paperdrop --list-bundled-presets | --list-bundled-presets-json
     \\paperdrop --help | --version
     \\Bundled selectors take .milk basenames. A seed without DIR uses bundled presets.
     \\--beat-clock receives PAPERBEAT/1 UDP packets on 127.0.0.1 (default 41920, ports 1024..65535).
-    \\--list-bundled-presets must be used alone. It lists basenames without rendering.
+    \\--cycle-seconds and --cycle-bars smoothly rotate Deck A in live mode; --cycle-bars requires --beat-clock.
+    \\--list-bundled-presets and --list-bundled-presets-json must be used alone.
     \\
 ;
 
@@ -38,9 +39,12 @@ pub const Options = struct {
     bundled_preset: ?[]const u8 = null,
     preset_dir: ?[]const u8 = null,
     preset_duration: f64 = 30,
+    cycle_seconds: ?u32 = null,
+    cycle_bars: ?u32 = null,
     deck_b: ?[]const u8 = null,
     deck_b_bundled: ?[]const u8 = null,
     list_bundled_presets: bool = false,
+    list_bundled_presets_json: bool = false,
     mashup: ?[4][]const u8 = null,
     mashup_dir: ?[]const u8 = null,
     mashup_seed: ?u64 = null,
@@ -67,6 +71,10 @@ pub const Options = struct {
     height: i32 = 720,
     frames: ?u32 = null,
 
+    pub fn autoCycle(self: Options) bool {
+        return self.cycle_seconds != null or self.cycle_bars != null;
+    }
+
     pub fn parse(args: []const []const u8) !Options {
         // Check before --help and --version can return early in either order.
         for (args) |arg| {
@@ -74,10 +82,15 @@ pub const Options = struct {
                 if (args.len != 1) return error.ConflictingListOptions;
                 return .{ .list_bundled_presets = true };
             }
+            if (eq(u8, arg, "--list-bundled-presets-json")) {
+                if (args.len != 1) return error.ConflictingListOptions;
+                return .{ .list_bundled_presets_json = true };
+            }
         }
         var opts: Options = .{};
         var weight: ?f32 = null;
         var source_set = false;
+        var preset_duration_set = false;
         var fps: ?u32 = null;
         var width: ?i32 = null;
         var height: ?i32 = null;
@@ -119,7 +132,12 @@ pub const Options = struct {
             } else if (eq(u8, key, "--preset-dir")) {
                 opts.preset_dir = value;
             } else if (eq(u8, key, "--preset-duration")) {
+                preset_duration_set = true;
                 opts.preset_duration = try bounded(f64, value, 0.001, 1e9);
+            } else if (eq(u8, key, "--cycle-seconds")) {
+                opts.cycle_seconds = try boundedUint(u32, value, 5, 86400);
+            } else if (eq(u8, key, "--cycle-bars")) {
+                opts.cycle_bars = try boundedUint(u32, value, 1, 64);
             } else if (eq(u8, key, "--deck-b")) {
                 opts.deck_b = value;
             } else if (eq(u8, key, "--deck-b-bundled")) {
@@ -201,14 +219,21 @@ pub const Options = struct {
         }
         if (opts.mashup_seed != null and opts.mashup_dir == null) selections += 1;
         if (selections > 1 or (opts.deck_b != null and opts.deck_b_bundled != null)) return error.ConflictingPresetOptions;
+        if (opts.cycle_seconds != null and opts.cycle_bars != null) return error.ConflictingCycleOptions;
+        if (opts.cycle_bars != null and opts.beat_clock == null) return error.CycleBarsRequiresBeatClock;
         if (opts.render_frames) {
-            if (opts.audio or source_set or opts.beat_clock != null or opts.status_fd != null or opts.live_control or opts.output != null or
+            if (opts.audio or source_set or opts.beat_clock != null or opts.autoCycle() or opts.status_fd != null or opts.live_control or opts.output != null or
                 opts.screensaver or opts.dismiss or opts.still != null or opts.export_mashup != null or opts.preview_live or
                 width != null or height != null or opts.frames != null or (opts.audio_wav != null and opts.test_beat)) return error.ConflictingRenderOptions;
             if (opts.audio_wav == null and opts.duration == null) return error.RenderDurationRequired;
             width = render_size.?[0];
             height = render_size.?[1];
         } else if (opts.audio_wav != null or opts.duration != null or opts.raw_rgba) return error.RenderModeRequired;
+        if (opts.autoCycle()) {
+            if (preset_duration_set or opts.preset != null or opts.bundled_preset != null or opts.mashup != null or
+                opts.mashup_dir != null or opts.mashup_seed != null or opts.still != null or opts.export_mashup != null or
+                opts.preview_live) return error.ConflictingCycleOptions;
+        }
         if ((opts.audio and opts.test_beat) or (opts.beat_clock != null and opts.test_beat) or (source_set and !opts.audio)) return error.ConflictingAudioOptions;
         if (opts.dismiss and !opts.screensaver) return error.DismissRequiresScreensaver;
         if (opts.live_control and opts.status_fd == null) return error.LiveControlRequiresStatusFd;
@@ -241,6 +266,14 @@ pub fn validBundledBasename(name: []const u8) bool {
 fn positive(comptime T: type, s: []const u8, max: T) !T {
     const n = try std.fmt.parseInt(T, s, 10);
     if (n < 1 or n > max) return error.OutOfRange;
+    return n;
+}
+
+fn boundedUint(comptime T: type, s: []const u8, min: T, max: T) !T {
+    if (s.len == 0) return error.InvalidCycleInterval;
+    for (s) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidCycleInterval;
+    const n = std.fmt.parseInt(T, s, 10) catch return error.OutOfRange;
+    if (n < min or n > max) return error.OutOfRange;
     return n;
 }
 
@@ -477,4 +510,62 @@ test "CLI accepts optional --beat-clock ports and rejects invalid ports or offli
     try std.testing.expectError(error.ConflictingAudioOptions, Options.parse(&.{ "--beat-clock", "--test-beat" }));
     try std.testing.expectError(error.ConflictingExportOptions, Options.parse(&.{ "--beat-clock", "--export-mashup", "out.milk", "--mashup-seed", "1" }));
     try std.testing.expectError(error.ConflictingListOptions, Options.parse(&.{ "--beat-clock", "--list-bundled-presets" }));
+}
+
+test "CLI requires --list-bundled-presets-json to stand alone in either order" {
+    const json_flag = "--list-bundled-presets-json";
+    try std.testing.expect((try Options.parse(&.{json_flag})).list_bundled_presets_json);
+    const only = [_][]const u8{json_flag};
+    inline for (.{
+        [_][]const u8{"--list-bundled-presets"},
+        [_][]const u8{ "--fps", "60" },
+        [_][]const u8{"--audio"},
+        [_][]const u8{"--help"},
+        [_][]const u8{"--version"},
+        [_][]const u8{ "--cycle-seconds", "10" },
+        only,
+    }) |other| {
+        try std.testing.expectError(error.ConflictingListOptions, Options.parse(&(only ++ other)));
+        try std.testing.expectError(error.ConflictingListOptions, Options.parse(&(other ++ only)));
+    }
+}
+
+test "CLI validates --cycle-seconds and --cycle-bars bounds and mutual exclusions" {
+    const defaults = try Options.parse(&.{});
+    try std.testing.expect(!defaults.autoCycle());
+    try std.testing.expect(defaults.cycle_seconds == null and defaults.cycle_bars == null);
+
+    const by_seconds = try Options.parse(&.{ "--cycle-seconds", "5" });
+    try std.testing.expect(by_seconds.autoCycle() and by_seconds.cycle_seconds.? == 5 and by_seconds.cycle_bars == null);
+    try std.testing.expectEqual(@as(?u32, 86400), (try Options.parse(&.{ "--cycle-seconds", "86400" })).cycle_seconds);
+    try std.testing.expectEqual(@as(?u32, 42), (try Options.parse(&.{ "--preset-dir", "presets", "--cycle-seconds", "42" })).cycle_seconds);
+
+    const by_bars = try Options.parse(&.{ "--beat-clock", "41920", "--cycle-bars", "1" });
+    try std.testing.expect(by_bars.autoCycle() and by_bars.cycle_bars.? == 1 and by_bars.beat_clock.? == 41920);
+    try std.testing.expectEqual(@as(?u32, 64), (try Options.parse(&.{ "--cycle-bars", "64", "--beat-clock" })).cycle_bars);
+
+    for ([_][]const u8{ "0", "4", "86401", "999999999999" }) |bad| {
+        try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--cycle-seconds", bad }));
+    }
+    for ([_][]const u8{ "-5", "+5", "5.5", "1_0", "abc" }) |bad| {
+        try std.testing.expectError(error.InvalidCycleInterval, Options.parse(&.{ "--cycle-seconds", bad }));
+    }
+    for ([_][]const u8{ "0", "65", "999999999999" }) |bad| {
+        try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--beat-clock", "--cycle-bars", bad }));
+    }
+    for ([_][]const u8{ "-1", "+1", "2.0", "1_6", "bar" }) |bad| {
+        try std.testing.expectError(error.InvalidCycleInterval, Options.parse(&.{ "--beat-clock", "--cycle-bars", bad }));
+    }
+
+    try std.testing.expectError(error.CycleBarsRequiresBeatClock, Options.parse(&.{ "--cycle-bars", "4" }));
+    try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--beat-clock", "--cycle-seconds", "10", "--cycle-bars", "4" }));
+    try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--cycle-seconds", "10", "--preset-duration", "20" }));
+    try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--cycle-seconds", "10", "--bundled-preset", "01-everforest-pulse.milk" }));
+    try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--cycle-seconds", "10", "--preset", "a.milk" }));
+    try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--cycle-seconds", "10", "--mashup-seed", "1" }));
+    try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--cycle-seconds", "10", "--export-still-png", "a.png" }));
+    try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--cycle-seconds", "10", "--preview-live" }));
+    try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--beat-clock", "--cycle-bars", "4", "--preview-live" }));
+    try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--beat-clock", "--cycle-bars", "4", "--bundled-preset", "01-everforest-pulse.milk" }));
+    try std.testing.expectError(error.ConflictingRenderOptions, Options.parse(&.{ "--render-frames", "320x180", "--duration", "1", "--cycle-seconds", "10" }));
 }

@@ -23,6 +23,83 @@ pub const PresetSource = struct {
     data: [:0]const u8,
 };
 
+pub const Mood = enum {
+    ambient,
+    geometric,
+    psychedelic,
+    cyber,
+    organic,
+    minimal,
+};
+
+const bundled_moods = std.StaticStringMap(Mood).initComptime(.{
+    .{ "01-everforest-pulse.milk", .organic },
+    .{ "02-neon-vortex.milk", .cyber },
+    .{ "03-solar-flare.milk", .ambient },
+    .{ "04-jade-ribbons.milk", .organic },
+    .{ "05-cyber-grid.milk", .cyber },
+    .{ "06-deep-nebula.milk", .ambient },
+    .{ "07-kaleido-lotus.milk", .geometric },
+    .{ "08-liquid-chrome.milk", .minimal },
+    .{ "09-acid-bloom.milk", .psychedelic },
+    .{ "10-aurora-warp.milk", .ambient },
+    .{ "11-hyper-tunnel.milk", .cyber },
+    .{ "12-prism-fracture.milk", .geometric },
+    .{ "13-bioluminescent-abyss.milk", .organic },
+    .{ "14-molten-amber.milk", .ambient },
+    .{ "15-retro-oscilloscope.milk", .cyber },
+    .{ "16-velvet-horizon.milk", .minimal },
+    .{ "17-fractal-bloom.milk", .psychedelic },
+    .{ "18-starlight-warp.milk", .ambient },
+    .{ "19-everforest-canopy.milk", .organic },
+    .{ "20-plasma-lotus.milk", .psychedelic },
+    .{ "21-synth-canyon.milk", .cyber },
+    .{ "22-liquid-mercury.milk", .minimal },
+    .{ "23-golden-spiral.milk", .geometric },
+    .{ "24-midnight-rain.milk", .minimal },
+    .{ "25-holo-tunnel.milk", .cyber },
+    .{ "26-orbital-rings.milk", .geometric },
+    .{ "27-acid-kaleidoscope.milk", .psychedelic },
+    .{ "28-aurora-waves.milk", .ambient },
+    .{ "29-crt-lissajous.milk", .cyber },
+    .{ "30-stained-cathedral.milk", .geometric },
+    .{ "31-magnetic-torus.milk", .geometric },
+    .{ "32-coral-caustics.milk", .organic },
+    .{ "33-fractal-fern.milk", .organic },
+    .{ "34-synthwave-horizon.milk", .cyber },
+    .{ "35-bioluminescent-reef.milk", .organic },
+    .{ "36-chrome-helix.milk", .minimal },
+    .{ "37-solar-prominence.milk", .ambient },
+    .{ "38-neon-origami.milk", .geometric },
+    .{ "39-warp-core.milk", .cyber },
+    .{ "40-prism-lattice.milk", .geometric },
+    .{ "41-sacred-mandala.milk", .geometric },
+    .{ "42-liquid-plasma.milk", .psychedelic },
+    .{ "43-cyber-vector.milk", .cyber },
+    .{ "44-hadal-jelly.milk", .organic },
+    .{ "45-solar-corona.milk", .ambient },
+    .{ "46-moss-canopy.milk", .ambient },
+    .{ "47-op-art-moire.milk", .minimal },
+    .{ "48-quantum-tunnel.milk", .cyber },
+});
+
+pub fn presetMood(name: []const u8) Mood {
+    if (bundled_moods.get(name)) |mood| return mood;
+    if (containsAny(name, &.{ "acid", "plasma", "psyched", "fractal-bloom" })) return .psychedelic;
+    if (containsAny(name, &.{ "cyber", "neon", "synth", "crt", "oscilloscope", "quantum", "holo", "warp-core" })) return .cyber;
+    if (containsAny(name, &.{ "mandala", "kaleido", "prism", "lattice", "origami", "spiral", "torus", "cathedral", "orbital" })) return .geometric;
+    if (containsAny(name, &.{ "fern", "coral", "reef", "jelly", "abyss", "jade", "forest", "canopy" })) return .organic;
+    if (containsAny(name, &.{ "chrome", "mercury", "moire", "op-art", "minimal", "rain", "velvet" })) return .minimal;
+    return .ambient;
+}
+
+fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
+    for (needles) |needle| {
+        if (std.mem.indexOf(u8, haystack, needle) != null) return true;
+    }
+    return false;
+}
+
 pub const Library = struct {
     paths: []const [:0]const u8 = &.{},
     paths_kind: PathKind = .external,
@@ -393,4 +470,17 @@ test "bundled loader keeps the original catalog when its path is replaced" {
     var pinned = try loadMashupSource(a, name, catalog.dir);
     defer pinned.deinit();
     try std.testing.expectEqualStrings(original, pinned.source);
+}
+
+test "bundled mood classification covers all 48 bundled presets and falls back cleanly" {
+    try std.testing.expectEqual(@as(usize, 48), bundled_moods.keys().len);
+    for (bundled_moods.keys()) |name| {
+        try std.testing.expectEqual(bundled_moods.get(name).?, presetMood(name));
+    }
+    try std.testing.expectEqual(Mood.cyber, presetMood("custom-neon-grid.milk"));
+    try std.testing.expectEqual(Mood.organic, presetMood("custom-deep-reef.milk"));
+    try std.testing.expectEqual(Mood.geometric, presetMood("custom-mandala.milk"));
+    try std.testing.expectEqual(Mood.psychedelic, presetMood("custom-acid-dream.milk"));
+    try std.testing.expectEqual(Mood.minimal, presetMood("custom-chrome-line.milk"));
+    try std.testing.expectEqual(Mood.ambient, presetMood("custom-unclassified.milk"));
 }

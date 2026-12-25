@@ -23,7 +23,7 @@ from helper_lifecycle import check_helpers, children, state, wait_for
 binary, evidence = map(lambda x: Path(x).resolve(), sys.argv[1:3])
 evidence.mkdir(parents=True, exist_ok=False)
 presets = sorted(Path("presets").glob("*.milk"))
-assert len(presets) == 40, presets
+assert len(presets) == 48, presets
 width, height = 640, 360
 blend_modes = ("mix", "add", "screen", "multiply", "difference", "luma-key", "wipe",
                "radial-split", "beat-crossfade", "spiral-wipe",
@@ -1107,16 +1107,25 @@ def check_bundled_catalog(root):
     expected = "".join(f"{p.name}\n" for p in presets)
     assert listing.stdout == expected and not listing.stderr, listing
     (evidence / "bundled-presets.txt").write_text(listing.stdout)
-    print(f"listed {len(presets)} installed presets in basename order without a display or EGL vendor", flush=True)
+    json_listing = command("--list-bundled-presets-json", env=env)
+    assert not json_listing.stderr, json_listing
+    catalog_json = json.loads(json_listing.stdout)
+    assert len(catalog_json) == len(presets), catalog_json
+    valid_moods = {"ambient", "geometric", "psychedelic", "cyber", "organic", "minimal"}
+    for idx, (entry, preset) in enumerate(zip(catalog_json, presets, strict=True)):
+        assert set(entry.keys()) == {"index", "name", "mood"}, entry
+        assert entry["index"] == idx and entry["name"] == preset.name and entry["mood"] in valid_moods, entry
+    (evidence / "bundled-presets.json").write_text(json_listing.stdout)
+    print(f"listed {len(presets)} installed presets (plain + JSON) without a display or EGL vendor", flush=True)
 
-    list_flag = "--list-bundled-presets"
-    for other in (("--fps", "60"), ("--audio",), ("--export-still-png", "out.png"),
-                  ("--status-fd", "3"), ("--preset", "any.milk"), ("--help",), ("--version",)):
-        for args in ((list_flag, *other), (*other, list_flag)):
-            conflict = command(*args, env=env, check=False)
-            assert conflict.returncode == 2 and not conflict.stdout and "ConflictingListOptions" in conflict.stderr, conflict
+    for list_flag in ("--list-bundled-presets", "--list-bundled-presets-json"):
+        for other in (("--fps", "60"), ("--audio",), ("--export-still-png", "out.png"),
+                      ("--status-fd", "3"), ("--preset", "any.milk"), ("--help",), ("--version",)):
+            for args in ((list_flag, *other), (*other, list_flag)):
+                conflict = command(*args, env=env, check=False)
+                assert conflict.returncode == 2 and not conflict.stdout and "ConflictingListOptions" in conflict.stderr, conflict
     assert not (root / "out.png").exists()
-    print("bundled listing rejected 14 mixed invocations in both argument orders", flush=True)
+    print("bundled listing (plain + JSON) rejected 28 mixed invocations in both argument orders", flush=True)
 
     for flag in ("--bundled-preset", "--deck-b-bundled"):
         traversal = command(flag, "../foo.milk", env=env, check=False)
@@ -1132,6 +1141,7 @@ def check_bundled_catalog(root):
     linked = "linked.milk"
     (override / linked).symlink_to(presets[0].resolve())
     bundled_env = dict(env, PAPERDROP_PRESETS_DIR=str(override))
+    list_flag = "--list-bundled-presets"
     custom = command(list_flag, env=bundled_env)
     assert custom.stdout == "a.milk\nz.milk\n" and not custom.stderr, custom
     for flag in ("--bundled-preset", "--deck-b-bundled"):
@@ -1266,6 +1276,59 @@ def exercise(root, linked_dir):
             time.sleep(0.05)
         assert actual[:len(presets)] == [f"info: deck A: {p}" for p in presets], actual
         print(f"preset rotation visited all {len(presets)} in sorted order", flush=True)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with client("cycle-bars-live", "--beat-clock", str(port), "--cycle-bars", "1", "--output", "HEADLESS-1", "--fps", "30") as (_, expect):
+        expect(b"READY")
+        log = evidence / "cycle-bars-live.log"
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            bpm = 240.0
+            quantum = 4.0
+            t0 = time.monotonic()
+            deadline = t0 + 8.0
+            actual = []
+            seen_at = []
+            while time.monotonic() < deadline:
+                now = time.monotonic()
+                beat = (now - t0) * (bpm / 60.0)
+                pkt = f"PAPERBEAT/1 {bpm:.3f} {beat:.3f} {quantum:.3f} 1 {time.monotonic_ns()} verify".encode()
+                sender.sendto(pkt, ("127.0.0.1", port))
+                trace = log.read_text()
+                assert "preset_switch_failed" not in trace, trace
+                actual = [line for line in trace.splitlines() if line.startswith("info: deck A: ")]
+                while len(seen_at) < len(actual):
+                    seen_at.append(now - t0)
+                if len(actual) >= 3:
+                    break
+                time.sleep(0.08)
+            assert actual[:3] == [f"info: deck A: {p.name}" for p in presets[:3]], actual
+            dt1 = seen_at[1] - seen_at[0]
+            dt2 = seen_at[2] - seen_at[1]
+            assert seen_at[1] >= 0.7 and dt2 >= 0.7, (seen_at, dt1, dt2)
+            print(f"--cycle-bars log order matched {presets[0].name} -> {presets[1].name} (+{dt1:.2f}s) -> {presets[2].name} (+{dt2:.2f}s)", flush=True)
+
+    with client("cycle-seconds-live", "--cycle-seconds", "5", "--output", "HEADLESS-1", "--fps", "30", "--test-beat") as (_, expect):
+        expect(b"READY")
+        ready_at = time.monotonic()
+        log = evidence / "cycle-seconds-live.log"
+        deadline = ready_at + 10.0
+        actual = []
+        switched_at = None
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            trace = log.read_text()
+            assert "preset_switch_failed" not in trace, trace
+            actual = [line for line in trace.splitlines() if line.startswith("info: deck A: ")]
+            if len(actual) >= 2:
+                switched_at = now
+                break
+            time.sleep(0.1)
+        assert actual[:2] == [f"info: deck A: {p.name}" for p in presets[:2]], actual
+        elapsed = switched_at - ready_at
+        assert elapsed >= 4.5, (elapsed, actual)
+        print(f"--cycle-seconds log order matched {presets[0].name} -> {presets[1].name} after {elapsed:.2f}s (>=4.5s floor)", flush=True)
 
 
 signal.signal(signal.SIGTERM, interrupt)

@@ -400,12 +400,12 @@ pub const Scene = struct {
                 self.preset = .{ .mashup = data };
                 return;
             }
-        } else if (self.opts.live_control or paths.len <= 1 or now < self.next_switch) return;
+        } else if (self.opts.live_control or self.opts.autoCycle() or paths.len <= 1 or now < self.next_switch) return;
         self.next_switch = now +| @as(u64, @intFromFloat(self.opts.preset_duration * std.time.ns_per_s));
         for (0..paths.len) |_| {
             const index = self.next_preset;
             self.next_preset = (self.next_preset + 1) % paths.len;
-            const data = if (self.opts.live_control) self.library.readPlaylist(alloc, index) catch continue else null;
+            const data = if (self.opts.live_control or self.opts.autoCycle()) self.library.readPlaylist(alloc, index) catch continue else null;
             const preset: Preset = .{ .playlist = .{ .index = index, .data = data } };
             self.loadPreset(preset, false) catch {
                 if (data) |snapshot| alloc.free(snapshot);

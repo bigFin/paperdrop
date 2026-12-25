@@ -11,6 +11,7 @@ const pm = @import("projectm.zig");
 const Audio = @import("audio.zig").Input;
 const AudioFrame = @import("audio.zig").Frame;
 const Options = @import("cli.zig").Options;
+const beat_clock = @import("beat_clock.zig");
 const protocol = @import("control.zig");
 // Zig 0.15.2's std.posix.POLL omits the Linux read-half-close bit.
 const poll_rdhup: i16 = @cImport({
@@ -474,13 +475,38 @@ const Control = struct {
     deck_b: gl.DeckB = .startup,
     cursor: usize = 0,
     next_switch: ?u64 = null,
+    bar_tracker: beat_clock.BarTracker = .{},
     input_closed: bool = false,
     eof: bool = false,
     drain_until: ?u64 = null,
     const drain_grace = 2 * std.time.ns_per_s;
 
     fn resetTimer(self: *Control, opts: Options, now: u64) void {
-        self.next_switch = now +| @as(u64, @intFromFloat(opts.preset_duration * std.time.ns_per_s));
+        if (opts.cycle_bars != null) {
+            self.next_switch = null;
+            self.bar_tracker.reset();
+            return;
+        }
+        const seconds: f64 = if (opts.cycle_seconds) |s| @floatFromInt(s) else opts.preset_duration;
+        self.next_switch = now +| @as(u64, @intFromFloat(seconds * std.time.ns_per_s));
+    }
+
+    fn rebaseTimer(self: *Control, opts: Options, now: u64) void {
+        if (opts.cycle_bars != null) {
+            self.next_switch = null;
+            self.bar_tracker.rebase();
+            return;
+        }
+        self.resetTimer(opts, now);
+    }
+
+    fn rotatePlaylist(self: *Control, opts: Options, library: pm.Library, env: *Registry, r: gl.Egl, now: u64) void {
+        self.resetTimer(opts, now);
+        for (1..library.paths.len + 1) |step| {
+            const candidate = (self.cursor + step) % library.paths.len;
+            self.switchPlaylist(library, candidate, env, r) catch continue;
+            break;
+        } else std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
     }
 
     fn deinit(self: *Control) void {
@@ -567,13 +593,13 @@ const Control = struct {
                 const len = library.paths.len;
                 const index = if (cmd == .next) (self.cursor + 1) % len else (self.cursor + len - 1) % len;
                 try self.switchPlaylist(library, index, env, r);
-                self.resetTimer(opts.*, now);
+                self.rebaseTimer(opts.*, now);
             },
             .mashup => |seed| {
                 const data = try library.roll(alloc, opts.mashup_dir, seed);
                 errdefer alloc.free(data);
                 try self.switchTo(.{ .a = .{ .mashup = data } }, env, r);
-                self.resetTimer(opts.*, now);
+                self.rebaseTimer(opts.*, now);
             },
             .preset => |name| {
                 const preset = try library.readBundled(alloc, name);
@@ -585,7 +611,7 @@ const Control = struct {
                         break;
                     };
                 }
-                self.resetTimer(opts.*, now);
+                self.rebaseTimer(opts.*, now);
             },
             .deck_b => |name| {
                 const selection: gl.DeckB = if (name) |basename| .{ .bundled = try library.readBundled(alloc, basename) } else .off;
@@ -655,6 +681,7 @@ fn nonblock(fd: i32) !usize {
 
 pub fn run(original_opts: Options, library: pm.Library, input: *Audio, status: *Status) !void {
     var opts = original_opts;
+    const shared_control = opts.live_control or opts.autoCycle();
     var replies: Replies = .{};
     var control: Control = .{};
     defer control.deinit();
@@ -691,15 +718,10 @@ pub fn run(original_opts: Options, library: pm.Library, input: *Audio, status: *
         var active = false;
         var frame: ?AudioFrame = null;
         try env.reconcile(r, now);
-        if (opts.live_control and library.playlist and library.paths.len > 1 and
-            control.next_switch != null and now >= control.next_switch.? and env.selection(opts).selected)
+        if (shared_control and opts.cycle_bars == null and library.playlist and library.paths.len > 1 and
+            control.preset != null and control.next_switch != null and now >= control.next_switch.? and env.selection(opts).selected)
         {
-            control.resetTimer(opts, now);
-            for (1..library.paths.len + 1) |step| {
-                const candidate = (control.cursor + step) % library.paths.len;
-                control.switchPlaylist(library, candidate, &env, r) catch continue;
-                break;
-            } else std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
+            control.rotatePlaylist(opts, library, &env, r, now);
         }
         var retry: ?u64 = null;
         var new_commit = false;
@@ -716,9 +738,18 @@ pub fn run(original_opts: Options, library: pm.Library, input: *Audio, status: *
             // Don't let a covered output hold up the others.
             active = true;
             if (o.dirty or tick) {
-                if (frame == null) frame = input.frame(opts.fps, now);
+                if (frame == null) {
+                    frame = input.frame(opts.fps, now);
+                    if (opts.cycle_bars) |bars| {
+                        if (library.playlist and library.paths.len > 1 and control.preset != null and
+                            env.selection(opts).selected and control.bar_tracker.update(input.last_clock, bars))
+                        {
+                            control.rotatePlaylist(opts, library, &env, r, now);
+                        }
+                    }
+                }
                 try o.render(r, opts, library, frame.?, now, control.preset, control.deck_b);
-                if (opts.live_control and control.preset == null and o.scene.?.preset.? == .playlist) {
+                if (shared_control and control.preset == null and o.scene.?.preset.? == .playlist) {
                     // Adopt the first drawable startup choice and its bytes,
                     // so later outputs get exactly the same source.
                     const scene = &o.scene.?;

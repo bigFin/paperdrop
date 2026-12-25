@@ -51,6 +51,7 @@ pub const Input = struct {
     clear_pending: bool = false,
     beat: bool = false,
     clock: ?beat_clock.Receiver = null,
+    last_clock: beat_clock.Sample = .{},
     clock_was_active: bool = false,
     sample: u64 = 0,
     remainder: u32 = 0,
@@ -197,6 +198,7 @@ pub const Input = struct {
             std.log.warn("beat clock read failed ({s}); continuing", .{@errorName(err)});
             break :blk .{};
         } else .{};
+        self.last_clock = clock_sample;
         const clock_active = clock_sample.playing and clock_sample.weight > 0;
         const pcm = self.readWithClock(fps, clock_sample, clock_active);
         if (!self.beat and self.child == null and !clock_active) self.envelope = .{};

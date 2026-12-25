@@ -129,19 +129,70 @@ pub const Sample = struct {
     quantum: f64 = 4,
     beat_phase: f64 = 0,
     bar_phase: f64 = 0,
+    bar_index: u64 = 0,
     beat_rate: f64 = 0,
     beat: f32 = 0,
     impact: f32 = 0,
     bar_accent: f32 = 0,
     energy: f32 = 0,
     crossfade: f32 = 0,
+    seek_gen: u64 = 0,
 };
+
+pub const BarTracker = struct {
+    last_bar: ?u64 = null,
+    last_seek_gen: u64 = 0,
+    bars_since_switch: u32 = 0,
+
+    /// Rebase after a manual preset command so the next rendered frame
+    /// establishes a fresh baseline without firing on an already-passed bar.
+    pub fn rebase(self: *BarTracker) void {
+        self.last_bar = null;
+        self.bars_since_switch = 0;
+    }
+
+    /// Reset only the rollover counter after an automatic preset rotation.
+    pub fn reset(self: *BarTracker) void {
+        self.bars_since_switch = 0;
+    }
+
+    pub fn update(self: *BarTracker, sample: Sample, cycle_bars: u32) bool {
+        if (!sample.locked or !sample.playing or cycle_bars == 0) {
+            self.last_bar = null;
+            return false;
+        }
+        const prev = self.last_bar;
+        self.last_bar = sample.bar_index;
+        if (prev == null or self.last_seek_gen != sample.seek_gen) {
+            self.last_seek_gen = sample.seek_gen;
+            return false;
+        }
+        if (sample.bar_index <= prev.?) return false;
+        const crossed = sample.bar_index - prev.?;
+        const total = @as(u64, self.bars_since_switch) + crossed;
+        if (total >= cycle_bars) {
+            self.bars_since_switch = 0;
+            return true;
+        }
+        self.bars_since_switch = @intCast(total);
+        return false;
+    }
+};
+
+fn floorBars(unwrapped_bar: f64, quantum: f64) u64 {
+    const bars = @floor(unwrapped_bar / quantum);
+    if (!std.math.isFinite(bars) or bars < 0) return 0;
+    return @intFromFloat(@min(bars, @as(f64, 1 << 52)));
+}
 
 pub const Oscillator = struct {
     anchor: ?Anchor = null,
+    seek_gen: u64 = 0,
 
     const Anchor = struct {
         beat: f64,
+        start_bar_phase: f64,
+        base_bars: u64 = 0,
         bpm: f64,
         quantum: f64,
         playing: bool,
@@ -164,20 +215,35 @@ pub const Oscillator = struct {
     };
 
     pub fn receive(self: *Oscillator, packet: Packet, rx_ns: u64) void {
-        var next: Anchor = .{ .beat = packet.beat, .bpm = packet.bpm, .quantum = packet.quantum, .playing = packet.playing, .rx_ns = rx_ns };
+        const packet_q = @max(1.0, packet.quantum);
+        var next: Anchor = .{
+            .beat = packet.beat,
+            .start_bar_phase = @mod(packet.beat, packet_q),
+            .bpm = packet.bpm,
+            .quantum = packet.quantum,
+            .playing = packet.playing,
+            .rx_ns = rx_ns,
+        };
+        var slewed = false;
         if (self.anchor) |prior| {
             if (prior.playing and next.playing and rx_ns -| prior.rx_ns < stale_ns) {
                 const predicted = prior.beat + prior.advance(rx_ns);
                 const difference = packet.beat - predicted;
-                if (@abs(difference) <= 0.5) {
+                if (@abs(difference) <= 0.5 and prior.quantum == next.quantum) {
+                    const q = @max(1.0, prior.quantum);
+                    const prior_unwrapped = prior.start_bar_phase + prior.advance(rx_ns);
                     next.beat = predicted;
+                    next.start_bar_phase = @mod(prior_unwrapped, q);
+                    next.base_bars = prior.base_bars +% floorBars(prior_unwrapped, q);
                     next.correction = difference;
                     // Spread jitter over at least 250 ms and never subtract
                     // more than half the nominal rate, even at 20 BPM.
                     next.slew_seconds = @max(0.25, @abs(difference) / (next.bpm / 120));
+                    slewed = true;
                 }
             }
         }
+        if (!slewed) self.seek_gen +%= 1;
         self.anchor = next;
     }
 
@@ -192,14 +258,17 @@ pub const Oscillator = struct {
             .weight = weight,
             .bpm = anchor.bpm,
             .quantum = anchor.quantum,
+            .seek_gen = self.seek_gen,
         };
         if (!anchor.playing) return out;
 
         const delta = anchor.advance(now_ns);
+        const q = @max(1.0, anchor.quantum);
+        const unwrapped_bar = anchor.start_bar_phase + delta;
         // Reduce the anchor first so even a large finite beat position can
         // advance a fractional phase without losing it to f64 rounding.
         const beat_phase = @mod(@mod(anchor.beat, 1) + delta, 1);
-        const bar_phase = @mod(@mod(anchor.beat, anchor.quantum) + delta, anchor.quantum);
+        const bar_phase = @mod(unwrapped_bar, q);
         const phase_f: f32 = @floatCast(beat_phase);
         const bar_f: f32 = @floatCast(bar_phase);
         const beat = @exp(-phase_f * 28);
@@ -207,6 +276,7 @@ pub const Oscillator = struct {
         const accent = if (bar_f < 1) @exp(-bar_f * 16) else 0;
         out.beat_phase = beat_phase;
         out.bar_phase = bar_phase;
+        out.bar_index = anchor.base_bars +% floorBars(unwrapped_bar, q);
         out.beat_rate = anchor.rate(now_ns);
         out.beat = beat;
         out.impact = impact;
@@ -702,4 +772,113 @@ test "coalesced stop and restart in one UDP drain snaps instead of slewing withi
     const anchor = receiver.oscillator.anchor.?;
     try testing.expectEqual(@as(f64, 64.35), anchor.beat);
     try testing.expectEqual(@as(f64, 0), anchor.correction);
+}
+
+test "BarTracker counts locked bar crossings and ignores pauses, seeks, and stale drops" {
+    var clock: Oscillator = .{};
+    var tracker: BarTracker = .{};
+    clock.receive(downbeat, 0); // 120 BPM, 4/4 => 2.0 s per bar.
+
+    // Initial lock arms phase without triggering a switch.
+    try testing.expect(!tracker.update(clock.sample(0), 2));
+    try testing.expect(!tracker.update(clock.sample(1500 * ms), 2));
+    // Smooth slew packet near the boundary does not bump seek_gen.
+    var jitter = downbeat;
+    jitter.beat = 67.85;
+    clock.receive(jitter, 1800 * ms);
+    try testing.expect(!tracker.update(clock.sample(1800 * ms), 2));
+    // Crossing bar 1 (at ~2000 ms) increments count to 1 of 2.
+    try testing.expect(!tracker.update(clock.sample(2200 * ms), 2));
+    try testing.expectEqual(@as(u32, 1), tracker.bars_since_switch);
+
+    // Seeking across a bar boundary bumps seek_gen and re-arms without switching.
+    var seek = downbeat;
+    seek.beat = 100.1;
+    clock.receive(seek, 2300 * ms);
+    try testing.expect(!tracker.update(clock.sample(2300 * ms), 2));
+    try testing.expectEqual(@as(u32, 1), tracker.bars_since_switch);
+
+    // Pause drops phase tracking without firing or erasing progress.
+    var paused = seek;
+    paused.playing = false;
+    clock.receive(paused, 2400 * ms);
+    try testing.expect(!tracker.update(clock.sample(2400 * ms), 2));
+    try testing.expect(tracker.last_bar == null);
+
+    // Resume and cross one real bar boundary to hit 2 of 2.
+    var resumed = downbeat;
+    resumed.beat = 107.8;
+    clock.receive(resumed, 2500 * ms);
+    try testing.expect(!tracker.update(clock.sample(2500 * ms), 2));
+    try testing.expect(tracker.update(clock.sample(2700 * ms), 2));
+    try testing.expectEqual(@as(u32, 0), tracker.bars_since_switch);
+
+    // Stale clock never triggers.
+    try testing.expect(!tracker.update(clock.sample(2500 * ms + stale_ns), 1));
+    try testing.expect(tracker.last_bar == null);
+
+    // Manual rebase clears both the counter and anchor so a switch arriving
+    // between a pre-boundary sample and a post-boundary frame does not fire.
+    var before_manual: Oscillator = .{};
+    var manual_tracker: BarTracker = .{};
+    before_manual.receive(downbeat, 0);
+    try testing.expect(!manual_tracker.update(before_manual.sample(1500 * ms), 1));
+    manual_tracker.rebase();
+    try testing.expect(manual_tracker.last_bar == null);
+    try testing.expectEqual(@as(u32, 0), manual_tracker.bars_since_switch);
+    before_manual.receive(.{ .bpm = 120, .beat = 67, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 1500 * ms);
+    try testing.expect(!manual_tracker.update(before_manual.sample(2100 * ms), 1));
+    before_manual.receive(.{ .bpm = 120, .beat = 70, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 3000 * ms);
+    try testing.expect(manual_tracker.update(before_manual.sample(4100 * ms), 1));
+}
+
+test "BarTracker catches bar boundaries at 1 fps (120 and 240 BPM), skipped frames, and multi-bar jumps" {
+    // 120 BPM, 4/4 at 1 fps: bar_phase sequence is 0, 2, 0, 2, 0.
+    var clock120: Oscillator = .{};
+    var t120: BarTracker = .{};
+    clock120.receive(downbeat, 0);
+    try testing.expect(!t120.update(clock120.sample(0), 1));
+    clock120.receive(.{ .bpm = 120, .beat = 66, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 1000 * ms);
+    try testing.expect(!t120.update(clock120.sample(1000 * ms), 1));
+    clock120.receive(.{ .bpm = 120, .beat = 68, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 2000 * ms);
+    try testing.expect(t120.update(clock120.sample(2000 * ms), 1));
+    clock120.receive(.{ .bpm = 120, .beat = 70, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 3000 * ms);
+    try testing.expect(!t120.update(clock120.sample(3000 * ms), 1));
+    clock120.receive(.{ .bpm = 120, .beat = 72, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 4000 * ms);
+    try testing.expect(t120.update(clock120.sample(4000 * ms), 1));
+
+    // 240 BPM, 4/4 at 1 fps: bar_phase sequence is 0, 0, 0 (one full bar per frame).
+    var clock240: Oscillator = .{};
+    var t240: BarTracker = .{};
+    clock240.receive(.{ .bpm = 240, .beat = 0, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 0);
+    try testing.expect(!t240.update(clock240.sample(0), 1));
+    try testing.expect(t240.update(clock240.sample(1000 * ms), 1));
+    clock240.receive(.{ .bpm = 240, .beat = 4, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 1000 * ms);
+    try testing.expect(t240.update(clock240.sample(2000 * ms), 1));
+    clock240.receive(.{ .bpm = 240, .beat = 8, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 2000 * ms);
+    try testing.expect(t240.update(clock240.sample(3000 * ms), 1));
+
+    // Skipped frames and multi-bar jumps accumulate crossings cleanly.
+    var skip: Oscillator = .{};
+    var tskip: BarTracker = .{};
+    skip.receive(.{ .bpm = 240, .beat = 0, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 0);
+    try testing.expect(!tskip.update(skip.sample(0), 4));
+    // Keep the clock fresh across a 3-bar frame skip, then cross 1 more bar.
+    skip.receive(.{ .bpm = 240, .beat = 6, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 1500 * ms);
+    skip.receive(.{ .bpm = 240, .beat = 12, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 3000 * ms);
+    try testing.expect(!tskip.update(skip.sample(3100 * ms), 4));
+    try testing.expectEqual(@as(u32, 3), tskip.bars_since_switch);
+    try testing.expect(tskip.update(skip.sample(4100 * ms), 4));
+    try testing.expectEqual(@as(u32, 0), tskip.bars_since_switch);
+
+    // Jumping >= cycle_bars in a single update fires once and keeps the new baseline.
+    var tjump: BarTracker = .{};
+    try testing.expect(!tjump.update(skip.sample(0), 2));
+    skip.receive(.{ .bpm = 240, .beat = 0, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 4200 * ms);
+    try testing.expect(!tjump.update(skip.sample(4200 * ms), 2));
+    skip.receive(.{ .bpm = 240, .beat = 6, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 5700 * ms);
+    skip.receive(.{ .bpm = 240, .beat = 12, .quantum = 4, .playing = true, .source_ts_ns = 0 }, 7200 * ms);
+    try testing.expect(tjump.update(skip.sample(7200 * ms), 2));
+    try testing.expectEqual(@as(u32, 0), tjump.bars_since_switch);
+    try testing.expect(!tjump.update(skip.sample(7300 * ms), 2));
 }

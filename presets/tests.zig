@@ -60,6 +60,14 @@ const preset_names = [_][]const u8{
     "38-neon-origami",
     "39-warp-core",
     "40-prism-lattice",
+    "41-sacred-mandala",
+    "42-liquid-plasma",
+    "43-cyber-vector",
+    "44-hadal-jelly",
+    "45-solar-corona",
+    "46-moss-canopy",
+    "47-op-art-moire",
+    "48-quantum-tunnel",
 };
 const preset_sources: [preset_names.len][]const u8 = sources: {
     var sources: [preset_names.len][]const u8 = undefined;
@@ -120,21 +128,25 @@ test "presets: every bundled preset parses and splices cleanly" {
     }
 
     // The modular sum covers every combination in any three domains, and every
-    // preset in each domain, in 40^3 = 64,000 cases rather than 2,560,000.
+    // preset in each domain, in 48^3 = 110,592 cases rather than 5,308,416.
+    // Reuse arena capacity across iterations so DebugAllocator tracking does
+    // not dominate runtime while still checking for leaks on exit.
+    var loop_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer loop_arena.deinit();
+    const scratch = loop_arena.allocator();
     for (&parsed, 0..) |*motion, m| {
         for (&parsed, 0..) |*overlays, o| {
             for (&parsed, 0..) |*warp, w| {
+                _ = loop_arena.reset(.retain_capacity);
                 const comp = &parsed[(m + o + w) % parsed.len];
-                const out = try mashup.splice(testing.allocator, .{
+                const out = try mashup.splice(scratch, .{
                     .motion = motion,
                     .overlays = overlays,
                     .warp = warp,
                     .comp = comp,
                 });
-                defer testing.allocator.free(out);
 
-                var merged = try mashup.parse(testing.allocator, out);
-                defer merged.deinit(testing.allocator);
+                const merged = try mashup.parse(scratch, out);
                 try expectLines(motion.motion_lines, merged.motion_lines);
                 try expectLines(overlays.overlay_lines, merged.overlay_lines);
                 try expectLines(warp.warp_lines, merged.warp_lines);
@@ -218,7 +230,7 @@ test "starter overlay equations use numbered projectM keys and variables" {
         try testing.expect(equations.contains("shape_0_per_frame"));
         try testing.expect(equations.contains("wave_0_per_frame"));
     }
-    try testing.expectEqual(@as(usize, 40), preset_names.len);
+    try testing.expectEqual(@as(usize, 48), preset_names.len);
     for (preset_sources[6..]) |source| {
         try testing.expect(std.mem.indexOf(u8, source, "SPDX-License-Identifier: GPL-3.0-only") != null);
         try testing.expect(std.mem.indexOf(u8, source, "\nwave_0_per_frame1=a =") != null);

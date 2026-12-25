@@ -31,6 +31,13 @@ pub fn main() !u8 {
         };
         return 0;
     }
+    if (opts.list_bundled_presets_json) {
+        listBundledPresetsJson() catch |err| {
+            std.log.err("{s}", .{@errorName(err)});
+            return 1;
+        };
+        return 0;
+    }
     if (opts.export_mashup) |path| {
         exportMashup(opts, path) catch |err| {
             std.log.err("mashup export '{s}': {s}", .{ path, @errorName(err) });
@@ -86,6 +93,43 @@ fn listBundledPresets() !void {
         try writeAll(posix.STDOUT_FILENO, name);
         try writeAll(posix.STDOUT_FILENO, "\n");
     }
+}
+
+fn listBundledPresetsJson() !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const catalog = try pm.bundled(arena.allocator());
+    defer catalog.close();
+    const json = try formatCatalogJson(arena.allocator(), catalog.names);
+    try writeAll(posix.STDOUT_FILENO, json);
+}
+
+fn formatCatalogJson(a: std.mem.Allocator, names: []const [:0]const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, "[\n");
+    for (names, 0..) |name, i| {
+        if (i != 0) try out.appendSlice(a, ",\n");
+        try out.writer(a).print("  {{\"index\": {d}, \"name\": \"", .{i});
+        try appendJsonEscaped(a, &out, name);
+        try out.writer(a).print("\", \"mood\": \"{s}\"}}", .{@tagName(pm.presetMood(name))});
+    }
+    try out.appendSlice(a, "\n]\n");
+    return out.toOwnedSlice(a);
+}
+
+fn appendJsonEscaped(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    for (s) |ch| switch (ch) {
+        '"' => try out.appendSlice(a, "\\\""),
+        '\\' => try out.appendSlice(a, "\\\\"),
+        0x08 => try out.appendSlice(a, "\\b"),
+        0x0c => try out.appendSlice(a, "\\f"),
+        '\n' => try out.appendSlice(a, "\\n"),
+        '\r' => try out.appendSlice(a, "\\r"),
+        '\t' => try out.appendSlice(a, "\\t"),
+        0x00...0x07, 0x0b, 0x0e...0x1f => try out.writer(a).print("\\u{x:0>4}", .{ch}),
+        else => try out.append(a, ch),
+    };
 }
 
 fn writeAll(fd: i32, text: []const u8) !void {
@@ -318,6 +362,26 @@ test "offline timing has gapless fractional-rate PCM chunks and whole-frame dura
     try std.testing.expectEqual(7, durationFrames(0.07, 100));
     try std.testing.expectEqual(8, durationFrames(0.071, 100));
     try std.testing.expectEqual(1, durationFrames(0.00001, 60));
+}
+
+test "catalog JSON formatting escapes special characters and produces valid JSON" {
+    const a = std.testing.allocator;
+    const names = [_][:0]const u8{
+        "01-everforest-pulse.milk",
+        "quoted\"name\\test.milk",
+    };
+    const raw = try formatCatalogJson(a, &names);
+    defer a.free(raw);
+    const Entry = struct { index: usize, name: []const u8, mood: []const u8 };
+    const parsed = try std.json.parseFromSlice([]Entry, a, raw, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.len);
+    try std.testing.expectEqual(@as(usize, 0), parsed.value[0].index);
+    try std.testing.expectEqualStrings("01-everforest-pulse.milk", parsed.value[0].name);
+    try std.testing.expectEqualStrings("organic", parsed.value[0].mood);
+    try std.testing.expectEqual(@as(usize, 1), parsed.value[1].index);
+    try std.testing.expectEqualStrings("quoted\"name\\test.milk", parsed.value[1].name);
+    try std.testing.expectEqualStrings("ambient", parsed.value[1].mood);
 }
 
 test {

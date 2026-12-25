@@ -13,6 +13,10 @@ nix build .
 ./result/bin/paperdrop --beat-clock --bundled-preset 25-holo-tunnel.milk \
   --deck-b-bundled 26-orbital-rings.milk --blend-mode beat-crossfade
 ./result/bin/paperdrop --list-bundled-presets
+./result/bin/paperdrop --list-bundled-presets-json
+./result/bin/paperdrop --cycle-seconds 30 --test-beat
+./result/bin/paperdrop --beat-clock --cycle-bars 8 \
+  --deck-b-bundled 26-orbital-rings.milk --blend-mode beat-crossfade
 ./result/bin/paperdrop --bundled-preset 10-aurora-warp.milk \
   --deck-b-bundled 07-kaleido-lotus.milk --blend-mode screen \
   --test-beat --export-still-png preview.png
@@ -52,12 +56,15 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   two seconds, the clock fades smoothly over 250 ms back to silence or live
   audio. `--beat-clock` cannot be combined with `--render-frames`,
   `--test-beat`, or `--export-mashup`.
-- The 40 bundled starters are original GPL-3.0-only presets. Paperdrop looks
+- The 48 bundled starters are original GPL-3.0-only presets. Paperdrop looks
   in `PAPERDROP_PRESETS_DIR` if set, otherwise in `../share/paperdrop/presets`
   relative to the executable, then in `./presets`. `--list-bundled-presets`
   must be used alone. It prints the selectable `.milk` basenames in sorted
-  order to stdout and exits without starting graphics or audio. The bundled
-  catalog only accepts regular files, not symlinks.
+  order to stdout and exits without starting graphics or audio.
+  `--list-bundled-presets-json` must also be used alone. It prints a JSON array
+  of `{"index": N, "name": "...", "mood": "..."}` entries classified into
+  `ambient`, `geometric`, `psychedelic`, `cyber`, `organic`, or `minimal`.
+  The bundled catalog only accepts regular files, not symlinks.
 - Use `--bundled-preset FILENAME` to fix Deck A and `--deck-b-bundled FILENAME`
   to fix Deck B, without passing full paths. Each selector takes a basename
   ending in `.milk`, without path separators, `..`, or control characters.
@@ -65,6 +72,14 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   Deck A selection, Paperdrop cycles through the bundled presets. To cycle a
   different directory, use `--preset-dir DIR`. The default interval is 30
   seconds; set `--preset-duration` to change it.
+- In live wallpaper mode, use `--cycle-seconds 5..86400` to rotate Deck A
+  smoothly through the active playlist on a wall-clock interval using
+  projectM's transition blend across all selected outputs. Alternatively, pass
+  `--beat-clock [PORT] --cycle-bars 1..64` to rotate smoothly on `PAPERBEAT/1`
+  bar boundaries while the transport clock is locked and playing.
+  `--cycle-seconds` and `--cycle-bars` cannot be combined with each other,
+  with `--preset-duration`, with a fixed Deck A preset or mashup, or with
+  offline export and preview modes. When omitted, existing behavior is unchanged.
 - `--mashup motion.milk,overlays.milk,warp.milk,comp.milk` takes each domain
   from its named file. `--mashup-seed 42` picks the four sources reproducibly
   from the sorted bundled catalog; they may repeat. Add `--mashup-dir DIR`
