@@ -32,7 +32,7 @@ pub fn main() !u8 {
         return 0;
     }
     if (opts.list_bundled_presets_json) {
-        listBundledPresetsJson() catch |err| {
+        listBundledPresetsJson(opts.mood) catch |err| {
             std.log.err("{s}", .{@errorName(err)});
             return 1;
         };
@@ -95,24 +95,28 @@ fn listBundledPresets() !void {
     }
 }
 
-fn listBundledPresetsJson() !void {
+fn listBundledPresetsJson(mood: ?pm.Mood) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const catalog = try pm.bundled(arena.allocator());
     defer catalog.close();
-    const json = try formatCatalogJson(arena.allocator(), catalog.names);
+    const json = try formatCatalogJson(arena.allocator(), catalog.names, mood);
     try writeAll(posix.STDOUT_FILENO, json);
 }
 
-fn formatCatalogJson(a: std.mem.Allocator, names: []const [:0]const u8) ![]u8 {
+fn formatCatalogJson(a: std.mem.Allocator, names: []const [:0]const u8, filter_mood: ?pm.Mood) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     try out.appendSlice(a, "[\n");
+    var emitted: usize = 0;
     for (names, 0..) |name, i| {
-        if (i != 0) try out.appendSlice(a, ",\n");
+        const mood = pm.presetMood(name);
+        if (filter_mood) |want| if (mood != want) continue;
+        if (emitted != 0) try out.appendSlice(a, ",\n");
         try out.writer(a).print("  {{\"index\": {d}, \"name\": \"", .{i});
         try appendJsonEscaped(a, &out, name);
-        try out.writer(a).print("\", \"mood\": \"{s}\"}}", .{@tagName(pm.presetMood(name))});
+        try out.writer(a).print("\", \"mood\": \"{s}\"}}", .{@tagName(mood)});
+        emitted += 1;
     }
     try out.appendSlice(a, "\n]\n");
     return out.toOwnedSlice(a);
@@ -370,7 +374,7 @@ test "catalog JSON formatting escapes special characters and produces valid JSON
         "01-everforest-pulse.milk",
         "quoted\"name\\test.milk",
     };
-    const raw = try formatCatalogJson(a, &names);
+    const raw = try formatCatalogJson(a, &names, null);
     defer a.free(raw);
     const Entry = struct { index: usize, name: []const u8, mood: []const u8 };
     const parsed = try std.json.parseFromSlice([]Entry, a, raw, .{});
@@ -382,6 +386,21 @@ test "catalog JSON formatting escapes special characters and produces valid JSON
     try std.testing.expectEqual(@as(usize, 1), parsed.value[1].index);
     try std.testing.expectEqualStrings("quoted\"name\\test.milk", parsed.value[1].name);
     try std.testing.expectEqualStrings("ambient", parsed.value[1].mood);
+
+    const filtered_raw = try formatCatalogJson(a, &names, .ambient);
+    defer a.free(filtered_raw);
+    const filtered = try std.json.parseFromSlice([]Entry, a, filtered_raw, .{});
+    defer filtered.deinit();
+    try std.testing.expectEqual(@as(usize, 1), filtered.value.len);
+    try std.testing.expectEqual(@as(usize, 1), filtered.value[0].index);
+    try std.testing.expectEqualStrings("quoted\"name\\test.milk", filtered.value[0].name);
+    try std.testing.expectEqualStrings("ambient", filtered.value[0].mood);
+
+    const empty_raw = try formatCatalogJson(a, &names, .cyber);
+    defer a.free(empty_raw);
+    const empty = try std.json.parseFromSlice([]Entry, a, empty_raw, .{});
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), empty.value.len);
 }
 
 test {

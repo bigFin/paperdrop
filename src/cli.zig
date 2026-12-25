@@ -10,7 +10,8 @@ pub const usage =
     \\paperdrop [--output NAME] [--fps 1..240] [--screensaver [--dismiss-on-input]]
     \\  [--preset PATH | --bundled-preset FILENAME | --preset-dir DIR |
     \\   --mashup MOTION,OVERLAYS,WARP,COMP | --mashup-dir DIR [--mashup-seed U64] |
-    \\   --mashup-seed U64] [--preset-duration SECONDS | --cycle-seconds 5..86400 | --cycle-bars 1..64]
+    \\   --mashup-seed U64] [--mood ambient|cyber|geometric|minimal|organic|psychedelic]
+    \\  [--preset-duration SECONDS | --cycle-seconds 5..86400 | --cycle-bars 1..64] [--cycle-deck-b]
     \\  [--deck-b PATH | --deck-b-bundled FILENAME]
     \\  [--blend-mode mix|add|screen|multiply|difference|luma-key|wipe|radial-split|beat-crossfade|spiral-wipe|
     \\   luma-mask|kaleido-merge|wave-wipe|ring-burst]
@@ -25,22 +26,36 @@ pub const usage =
     \\paperdrop --render-frames WxH [preset and compositor options] [--fps 1..240]
     \\  [--audio-wav PATH | --test-beat] [--duration SECONDS] [--raw-rgba]
     \\  Offline rendering defaults to 60 fps and the WAV duration, if supplied.
-    \\paperdrop --list-bundled-presets | --list-bundled-presets-json
+    \\paperdrop --list-bundled-presets | --list-bundled-presets-json [--mood TAG]
     \\paperdrop --help | --version
     \\Bundled selectors take .milk basenames. A seed without DIR uses bundled presets.
     \\--beat-clock receives PAPERBEAT/1 UDP packets on 127.0.0.1 (default 41920, ports 1024..65535).
     \\--cycle-seconds and --cycle-bars smoothly rotate Deck A in live mode; --cycle-bars requires --beat-clock.
-    \\--list-bundled-presets and --list-bundled-presets-json must be used alone.
+    \\--cycle-deck-b makes Deck A and Deck B take turns, starting with A. It requires a cycle interval
+    \\and --deck-b, --deck-b-bundled, or --live-control.
+    \\--mood filters --list-bundled-presets-json and playlist rotation to one mood tag.
+    \\--list-bundled-presets must be used alone; --list-bundled-presets-json accepts only --mood.
     \\
 ;
+
+pub const Mood = enum {
+    ambient,
+    cyber,
+    geometric,
+    minimal,
+    organic,
+    psychedelic,
+};
 
 pub const Options = struct {
     preset: ?[]const u8 = null,
     bundled_preset: ?[]const u8 = null,
     preset_dir: ?[]const u8 = null,
+    mood: ?Mood = null,
     preset_duration: f64 = 30,
     cycle_seconds: ?u32 = null,
     cycle_bars: ?u32 = null,
+    cycle_deck_b: bool = false,
     deck_b: ?[]const u8 = null,
     deck_b_bundled: ?[]const u8 = null,
     list_bundled_presets: bool = false,
@@ -77,14 +92,22 @@ pub const Options = struct {
 
     pub fn parse(args: []const []const u8) !Options {
         // Check before --help and --version can return early in either order.
-        for (args) |arg| {
+        for (args, 0..) |arg, idx| {
             if (eq(u8, arg, "--list-bundled-presets")) {
                 if (args.len != 1) return error.ConflictingListOptions;
                 return .{ .list_bundled_presets = true };
             }
             if (eq(u8, arg, "--list-bundled-presets-json")) {
-                if (args.len != 1) return error.ConflictingListOptions;
-                return .{ .list_bundled_presets_json = true };
+                if (args.len == 1) return .{ .list_bundled_presets_json = true };
+                if (args.len == 3) {
+                    const mood_pair = if (idx == 0) args[1..3] else if (idx == 2) args[0..2] else return error.ConflictingListOptions;
+                    if (eq(u8, mood_pair[0], "--mood")) {
+                        if (mood_pair[1].len == 0 or std.mem.startsWith(u8, mood_pair[1], "--")) return error.MissingValue;
+                        return .{ .list_bundled_presets_json = true, .mood = try parseMood(mood_pair[1]) };
+                    }
+                }
+                if (args.len == 2 and eq(u8, args[1 - idx], "--mood")) return error.MissingValue;
+                return error.ConflictingListOptions;
             }
         }
         var opts: Options = .{};
@@ -100,7 +123,7 @@ pub const Options = struct {
             const key = args[i];
             if (eq(u8, key, "--help")) return error.Help;
             if (eq(u8, key, "--version")) return error.Version;
-            inline for (.{ "audio", "test-beat", "screensaver", "dismiss-on-input", "preview-live", "live-control", "raw-rgba" }, .{ "audio", "test_beat", "screensaver", "dismiss", "preview_live", "live_control", "raw_rgba" }) |flag, field| {
+            inline for (.{ "audio", "test-beat", "screensaver", "dismiss-on-input", "preview-live", "live-control", "raw-rgba", "cycle-deck-b" }, .{ "audio", "test_beat", "screensaver", "dismiss", "preview_live", "live_control", "raw_rgba", "cycle_deck_b" }) |flag, field| {
                 if (eq(u8, key, "--" ++ flag)) {
                     @field(opts, field) = true;
                     continue :args_loop;
@@ -131,6 +154,8 @@ pub const Options = struct {
                 opts.bundled_preset = value;
             } else if (eq(u8, key, "--preset-dir")) {
                 opts.preset_dir = value;
+            } else if (eq(u8, key, "--mood")) {
+                opts.mood = try parseMood(value);
             } else if (eq(u8, key, "--preset-duration")) {
                 preset_duration_set = true;
                 opts.preset_duration = try bounded(f64, value, 0.001, 1e9);
@@ -221,6 +246,8 @@ pub const Options = struct {
         if (selections > 1 or (opts.deck_b != null and opts.deck_b_bundled != null)) return error.ConflictingPresetOptions;
         if (opts.cycle_seconds != null and opts.cycle_bars != null) return error.ConflictingCycleOptions;
         if (opts.cycle_bars != null and opts.beat_clock == null) return error.CycleBarsRequiresBeatClock;
+        if (opts.cycle_deck_b and !opts.autoCycle()) return error.CycleDeckBRequiresAutoCycle;
+        if (opts.mood != null and (opts.preset != null or opts.bundled_preset != null or opts.mashup != null or opts.mashup_dir != null or opts.mashup_seed != null)) return error.ConflictingMoodOptions;
         if (opts.render_frames) {
             if (opts.audio or source_set or opts.beat_clock != null or opts.autoCycle() or opts.status_fd != null or opts.live_control or opts.output != null or
                 opts.screensaver or opts.dismiss or opts.still != null or opts.export_mashup != null or opts.preview_live or
@@ -237,6 +264,7 @@ pub const Options = struct {
         if ((opts.audio and opts.test_beat) or (opts.beat_clock != null and opts.test_beat) or (source_set and !opts.audio)) return error.ConflictingAudioOptions;
         if (opts.dismiss and !opts.screensaver) return error.DismissRequiresScreensaver;
         if (opts.live_control and opts.status_fd == null) return error.LiveControlRequiresStatusFd;
+        if (opts.cycle_deck_b and opts.deck_b == null and opts.deck_b_bundled == null and !opts.live_control) return error.CycleDeckBRequiresDeckB;
         const wayland_options = opts.status_fd != null or opts.output != null or opts.screensaver;
         if (opts.still != null and wayland_options) return error.ConflictingExportOptions;
         if (opts.export_mashup != null) {
@@ -275,6 +303,10 @@ fn boundedUint(comptime T: type, s: []const u8, min: T, max: T) !T {
     const n = std.fmt.parseInt(T, s, 10) catch return error.OutOfRange;
     if (n < min or n > max) return error.OutOfRange;
     return n;
+}
+
+fn parseMood(value: []const u8) !Mood {
+    return std.meta.stringToEnum(Mood, value) orelse error.InvalidMood;
 }
 
 fn parseBeatClockPort(value: []const u8) !u16 {
@@ -568,4 +600,42 @@ test "CLI validates --cycle-seconds and --cycle-bars bounds and mutual exclusion
     try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--beat-clock", "--cycle-bars", "4", "--preview-live" }));
     try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--beat-clock", "--cycle-bars", "4", "--bundled-preset", "01-everforest-pulse.milk" }));
     try std.testing.expectError(error.ConflictingRenderOptions, Options.parse(&.{ "--render-frames", "320x180", "--duration", "1", "--cycle-seconds", "10" }));
+}
+
+test "CLI validates --mood filtering, conflicts and --list-bundled-presets-json --mood" {
+    for (std.enums.values(Mood)) |mood| {
+        const listed_after = try Options.parse(&.{ "--list-bundled-presets-json", "--mood", @tagName(mood) });
+        try std.testing.expect(listed_after.list_bundled_presets_json and listed_after.mood.? == mood);
+        const listed_before = try Options.parse(&.{ "--mood", @tagName(mood), "--list-bundled-presets-json" });
+        try std.testing.expect(listed_before.list_bundled_presets_json and listed_before.mood.? == mood);
+        const cycling = try Options.parse(&.{ "--mood", @tagName(mood), "--cycle-seconds", "10" });
+        try std.testing.expect(cycling.mood.? == mood and cycling.cycle_seconds.? == 10);
+    }
+    try std.testing.expectError(error.InvalidMood, Options.parse(&.{ "--mood", "vaporwave" }));
+    try std.testing.expectError(error.InvalidMood, Options.parse(&.{ "--list-bundled-presets-json", "--mood", "vaporwave" }));
+    try std.testing.expectError(error.MissingValue, Options.parse(&.{ "--list-bundled-presets-json", "--mood" }));
+    try std.testing.expectError(error.MissingValue, Options.parse(&.{ "--mood", "--list-bundled-presets-json" }));
+    try std.testing.expectError(error.ConflictingListOptions, Options.parse(&.{ "--list-bundled-presets", "--mood", "cyber" }));
+    try std.testing.expectError(error.ConflictingListOptions, Options.parse(&.{ "--list-bundled-presets-json", "--mood", "cyber", "--fps", "60" }));
+    try std.testing.expectError(error.ConflictingListOptions, Options.parse(&.{ "--mood", "cyber", "--list-bundled-presets-json", "--mood", "ambient" }));
+    try std.testing.expectError(error.ConflictingMoodOptions, Options.parse(&.{ "--mood", "cyber", "--bundled-preset", "02-neon-vortex.milk" }));
+    try std.testing.expectError(error.ConflictingMoodOptions, Options.parse(&.{ "--mood", "ambient", "--preset", "a.milk" }));
+    try std.testing.expectError(error.ConflictingMoodOptions, Options.parse(&.{ "--mood", "organic", "--mashup-seed", "42" }));
+    try std.testing.expectError(error.ConflictingMoodOptions, Options.parse(&.{ "--mood", "minimal", "--mashup-dir", "presets" }));
+    try std.testing.expectError(error.ConflictingMoodOptions, Options.parse(&.{ "--mood", "geometric", "--mashup", "a,b,c,d" }));
+    try std.testing.expect((try Options.parse(&.{ "--mood", "cyber", "--preset-dir", "presets" })).mood.? == .cyber);
+}
+
+test "CLI requires --cycle-seconds or --cycle-bars for --cycle-deck-b" {
+    try std.testing.expect(!(try Options.parse(&.{})).cycle_deck_b);
+    try std.testing.expectError(error.CycleDeckBRequiresAutoCycle, Options.parse(&.{"--cycle-deck-b"}));
+    try std.testing.expectError(error.CycleDeckBRequiresAutoCycle, Options.parse(&.{ "--deck-b-bundled", "05-cyber-grid.milk", "--blend-mode", "mix", "--cycle-deck-b" }));
+    try std.testing.expectError(error.CycleDeckBRequiresDeckB, Options.parse(&.{ "--cycle-seconds", "5", "--cycle-deck-b" }));
+    try std.testing.expectError(error.ConflictingCycleOptions, Options.parse(&.{ "--cycle-seconds", "5", "--cycle-deck-b", "--deck-b", "b.milk", "--preset-duration", "30" }));
+    try std.testing.expectError(error.ConflictingRenderOptions, Options.parse(&.{ "--render-frames", "320x180", "--duration", "1", "--cycle-seconds", "5", "--cycle-deck-b", "--deck-b", "b.milk" }));
+    try std.testing.expect((try Options.parse(&.{ "--cycle-seconds", "5", "--cycle-deck-b", "--live-control", "--status-fd", "3" })).cycle_deck_b);
+    const timed = try Options.parse(&.{ "--cycle-seconds", "10", "--deck-b-bundled", "05-cyber-grid.milk", "--blend-mode", "mix", "--cycle-deck-b", "--mood", "cyber" });
+    try std.testing.expect(timed.cycle_deck_b and timed.cycle_seconds.? == 10 and timed.mood.? == .cyber);
+    const beat = try Options.parse(&.{ "--beat-clock", "--cycle-bars", "4", "--deck-b", "b.milk", "--cycle-deck-b" });
+    try std.testing.expect(beat.cycle_deck_b and beat.cycle_bars.? == 4);
 }

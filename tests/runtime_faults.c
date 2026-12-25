@@ -24,11 +24,19 @@ static struct {
 } switch_callbacks[8];
 static unsigned callback_count;
 static unsigned smooth_loads;
+static bool reject_restore;
+static bool track_reopen;
+static projectm_handle quarantined_deck;
+static projectm_handle reopened_deck;
 
 projectm_handle projectm_create(void)
 {
     projectm_handle (*next)(void) = dlsym(RTLD_NEXT, "projectm_create");
     projectm_handle handle = next();
+    if (track_reopen && handle) {
+        track_reopen = false;
+        reopened_deck = handle;
+    }
     if (getenv("PD_TEST_DECK_RESOURCES")) {
         if (eglGetCurrentContext() == EGL_NO_CONTEXT) abort();
         if (handle) fprintf(stderr, "fixture resource: deck + %p\n", (void *)handle);
@@ -40,6 +48,11 @@ void projectm_destroy(projectm_handle instance)
 {
     void (*next)(projectm_handle) = dlsym(RTLD_NEXT, "projectm_destroy");
     next(instance);
+    if (instance == quarantined_deck) {
+        fputs("fixture: quarantined deck destroyed\n", stderr);
+        quarantined_deck = NULL;
+        track_reopen = true;
+    }
     if (getenv("PD_TEST_DECK_RESOURCES")) {
         if (eglGetCurrentContext() == EGL_NO_CONTEXT) abort();
         fprintf(stderr, "fixture resource: deck - %p\n", (void *)instance);
@@ -95,6 +108,28 @@ void projectm_set_preset_switch_failed_event_callback(projectm_handle instance,
     next(instance, callback, user);
 }
 
+static void reject_load(projectm_handle instance, const char *reason)
+{
+    for (unsigned i = 0; i < callback_count; ++i) {
+        if (switch_callbacks[i].handle == instance) {
+            switch_callbacks[i].callback("fixture", reason, switch_callbacks[i].user);
+            return;
+        }
+    }
+    abort();
+}
+
+void projectm_opengl_render_frame(projectm_handle instance)
+{
+    void (*next)(projectm_handle) = dlsym(RTLD_NEXT, "projectm_opengl_render_frame");
+    if (instance == quarantined_deck) fputs("fixture: rendered quarantined deck\n", stderr);
+    if (instance == reopened_deck) {
+        fputs("fixture: replacement deck drew its first frame\n", stderr);
+        reopened_deck = NULL;
+    }
+    next(instance);
+}
+
 void projectm_load_preset_data(projectm_handle instance, const char *data, bool smooth)
 {
     void (*next)(projectm_handle, const char *, bool) = dlsym(RTLD_NEXT, "projectm_load_preset_data");
@@ -106,15 +141,17 @@ void projectm_load_preset_data(projectm_handle instance, const char *data, bool 
     }
     const char *fail_on = getenv("PD_TEST_FAIL_SMOOTH_LOAD");
     const char *also_match_hard = getenv("PD_TEST_FAIL_LOAD_CONTAINS");
+    if (reject_restore && !smooth) {
+        reject_restore = false;
+        quarantined_deck = instance;
+        reject_load(instance, "injected first-output restoration failure");
+        return;
+    }
     if (fail_on && (smooth || (also_match_hard && strstr(data, also_match_hard))) &&
             ++smooth_loads == strtoul(fail_on, NULL, 10)) {
-        for (unsigned i = 0; i < callback_count; ++i) {
-            if (switch_callbacks[i].handle == instance) {
-                switch_callbacks[i].callback("fixture", "injected second-output load failure", switch_callbacks[i].user);
-                return;
-            }
-        }
-        abort();
+        reject_restore = getenv("PD_TEST_FAIL_RESTORE") != NULL;
+        reject_load(instance, "injected second-output load failure");
+        return;
     }
     next(instance, data, smooth);
 }

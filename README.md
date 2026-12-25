@@ -14,8 +14,9 @@ nix build .
   --deck-b-bundled 26-orbital-rings.milk --blend-mode beat-crossfade
 ./result/bin/paperdrop --list-bundled-presets
 ./result/bin/paperdrop --list-bundled-presets-json
-./result/bin/paperdrop --cycle-seconds 30 --test-beat
-./result/bin/paperdrop --beat-clock --cycle-bars 8 \
+./result/bin/paperdrop --list-bundled-presets-json --mood cyber
+./result/bin/paperdrop --cycle-seconds 30 --mood ambient --test-beat
+./result/bin/paperdrop --beat-clock --cycle-bars 8 --cycle-deck-b \
   --deck-b-bundled 26-orbital-rings.milk --blend-mode beat-crossfade
 ./result/bin/paperdrop --bundled-preset 10-aurora-warp.milk \
   --deck-b-bundled 07-kaleido-lotus.milk --blend-mode screen \
@@ -61,10 +62,19 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   relative to the executable, then in `./presets`. `--list-bundled-presets`
   must be used alone. It prints the selectable `.milk` basenames in sorted
   order to stdout and exits without starting graphics or audio.
-  `--list-bundled-presets-json` must also be used alone. It prints a JSON array
-  of `{"index": N, "name": "...", "mood": "..."}` entries classified into
+  `--list-bundled-presets-json` prints a JSON array of
+  `{"index": N, "name": "...", "mood": "..."}` entries classified into
   `ambient`, `geometric`, `psychedelic`, `cyber`, `organic`, or `minimal`.
+  You can combine it with `--mood TAG` to print only the matching entries
+  while keeping their original catalog `index`, `name`, and `mood`.
   The bundled catalog only accepts regular files, not symlinks.
+- Use `--mood TAG` (`ambient`, `cyber`, `geometric`, `minimal`, `organic`, or
+  `psychedelic`) to limit playlist rotation and auto-cycling to presets with
+  that mood tag. For `--preset-dir`, mood is inferred from the filename;
+  unclassified names are ambient. A playlist with no matches fails to start.
+  It cannot be combined with a fixed Deck A selection such as
+  `--bundled-preset`, `--preset`, `--mashup`, `--mashup-dir`, or
+  `--mashup-seed`.
 - Use `--bundled-preset FILENAME` to fix Deck A and `--deck-b-bundled FILENAME`
   to fix Deck B, without passing full paths. Each selector takes a basename
   ending in `.milk`, without path separators, `..`, or control characters.
@@ -76,10 +86,16 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   smoothly through the active playlist on a wall-clock interval using
   projectM's transition blend across all selected outputs. Alternatively, pass
   `--beat-clock [PORT] --cycle-bars 1..64` to rotate smoothly on `PAPERBEAT/1`
-  bar boundaries while the transport clock is locked and playing.
-  `--cycle-seconds` and `--cycle-bars` cannot be combined with each other,
-  with `--preset-duration`, with a fixed Deck A preset or mashup, or with
-  offline export and preview modes. When omitted, existing behavior is unchanged.
+  bar boundaries while the transport clock is locked and playing. Add
+  `--cycle-deck-b` to make the decks take turns, starting with Deck A. Deck A
+  rotates through its playlist and Deck B through the bundled catalog (filtered
+  by `--mood` if set). Each skips the other deck's current preset; if no new
+  preset is available, that deck stays put. This requires `--cycle-seconds` or
+  `--cycle-bars` and either a Deck B selector or `--live-control`. When Deck B
+  is off, only Deck A rotates. `--cycle-seconds` and `--cycle-bars` cannot be combined with
+  each other, with `--preset-duration`, with a fixed Deck A preset or mashup,
+  or with offline export and preview modes. When omitted, existing behavior is
+  unchanged.
 - `--mashup motion.milk,overlays.milk,warp.milk,comp.milk` takes each domain
   from its named file. `--mashup-seed 42` picks the four sources reproducibly
   from the sorted bundled catalog; they may repeat. Add `--mashup-dir DIR`
@@ -174,6 +190,8 @@ blocked for two seconds during that drain, Paperdrop exits anyway.
 Commands keep the Wayland surfaces, projectM decks, and audio capture running.
 If the selected output is absent, a preset command records the selection for
 when the output returns; shader compilation still requires a renderable output.
+If a mood-filtered playlist has just one preset, the next automatic Deck A turn
+restores it after a manual `PRESET` or `MASHUP`, unless Deck B is using it.
 
 ## Development
 

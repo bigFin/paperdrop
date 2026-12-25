@@ -474,6 +474,7 @@ const Control = struct {
     preset: ?gl.Preset = null,
     deck_b: gl.DeckB = .startup,
     cursor: usize = 0,
+    next_cycle_b: bool = false,
     next_switch: ?u64 = null,
     bar_tracker: beat_clock.BarTracker = .{},
     input_closed: bool = false,
@@ -500,13 +501,98 @@ const Control = struct {
         self.resetTimer(opts, now);
     }
 
+    fn deckBActive(self: Control, library: pm.Library) bool {
+        return switch (self.deck_b) {
+            .off => false,
+            .bundled => true,
+            .startup => library.deck_b != null,
+        };
+    }
+
+    fn deckBName(self: Control, library: pm.Library) []const u8 {
+        return switch (self.deck_b) {
+            .off => "",
+            .bundled => |src| src.name,
+            .startup => if (library.deck_b) |path| std.fs.path.basename(path) else "",
+        };
+    }
+
+    fn deckAName(self: Control, library: pm.Library) []const u8 {
+        return switch (self.preset.?) {
+            .playlist => |entry| std.fs.path.basename(library.paths[entry.index]),
+            .bundled => |src| src.name,
+            .mashup => "",
+        };
+    }
+
+    fn rotateDeckB(self: *Control, opts: Options, library: pm.Library, env: *Registry, r: gl.Egl) void {
+        const pool = if (library.catalog) |cat| cat.names else return;
+        const deck_a_name = self.deckAName(library);
+        const deck_b_name = self.deckBName(library);
+        // Start just after the current B selection if it is in the catalog.
+        const start = for (pool, 0..) |name, i| {
+            if (eq(u8, name, deck_b_name)) break i + 1;
+        } else 0;
+        var attempted = false;
+        for (0..pool.len) |step| {
+            const name = pool[(start + step) % pool.len];
+            if (opts.mood) |want| if (pm.presetMood(name) != want) continue;
+            if (eq(u8, name, deck_a_name) or eq(u8, name, deck_b_name)) continue;
+            attempted = true;
+            const preset = library.readBundled(alloc, name) catch continue;
+            self.switchTo(.{ .b = .{ .bundled = preset } }, env, r) catch {
+                alloc.free(preset.data);
+                continue;
+            };
+            return;
+        }
+        if (attempted) std.log.warn("deck B rotation: no preset could be loaded; retrying on its next turn", .{});
+    }
+
+    fn canRotate(self: Control, opts: Options, library: pm.Library) bool {
+        return library.playlist and library.paths.len != 0 and (library.paths.len > 1 or
+            (opts.cycle_deck_b and self.deckBActive(library)) or self.restoreSingleton(opts, library));
+    }
+
+    fn restoreSingleton(self: Control, opts: Options, library: pm.Library) bool {
+        if (opts.mood == null or library.paths.len != 1) return false;
+        const preset = self.preset orelse return false;
+        return switch (preset) {
+            .playlist => false,
+            .bundled => |src| library.paths_kind != .bundled or !eq(u8, src.name, library.paths[0]),
+            .mashup => true,
+        };
+    }
+
     fn rotatePlaylist(self: *Control, opts: Options, library: pm.Library, env: *Registry, r: gl.Egl, now: u64) void {
         self.resetTimer(opts, now);
+        const alternating = opts.cycle_deck_b and self.deckBActive(library);
+        const rotate_b = alternating and self.next_cycle_b;
+        self.next_cycle_b = alternating and !rotate_b;
+        if (rotate_b) {
+            self.rotateDeckB(opts, library, env, r);
+            return;
+        }
+        if (library.paths.len == 1) {
+            if (!self.restoreSingleton(opts, library) or
+                eq(u8, std.fs.path.basename(library.paths[0]), self.deckBName(library))) return;
+            self.switchPlaylist(library, 0, env, r) catch {
+                std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
+            };
+            return;
+        }
+        const deck_b_name = if (alternating) self.deckBName(library) else "";
+        const deck_a_name = if (alternating) self.deckAName(library) else "";
+        var attempted = false;
         for (1..library.paths.len + 1) |step| {
             const candidate = (self.cursor + step) % library.paths.len;
+            const name = std.fs.path.basename(library.paths[candidate]);
+            if (alternating and (eq(u8, name, deck_a_name) or eq(u8, name, deck_b_name))) continue;
+            attempted = true;
             self.switchPlaylist(library, candidate, env, r) catch continue;
-            break;
-        } else std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
+            return;
+        }
+        if (attempted) std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
     }
 
     fn deinit(self: *Control) void {
@@ -614,9 +700,11 @@ const Control = struct {
                 self.rebaseTimer(opts.*, now);
             },
             .deck_b => |name| {
+                const was_active = self.deckBActive(library);
                 const selection: gl.DeckB = if (name) |basename| .{ .bundled = try library.readBundled(alloc, basename) } else .off;
                 errdefer if (selection == .bundled) alloc.free(selection.bundled.data);
                 try self.switchTo(.{ .b = selection }, env, r);
+                if (was_active != self.deckBActive(library)) self.next_cycle_b = false;
             },
         }
     }
@@ -718,15 +806,16 @@ pub fn run(original_opts: Options, library: pm.Library, input: *Audio, status: *
         var active = false;
         var frame: ?AudioFrame = null;
         try env.reconcile(r, now);
-        if (shared_control and opts.cycle_bars == null and library.playlist and library.paths.len > 1 and
+        if (shared_control and opts.cycle_bars == null and control.canRotate(opts, library) and
             control.preset != null and control.next_switch != null and now >= control.next_switch.? and env.selection(opts).selected)
         {
             control.rotatePlaylist(opts, library, &env, r, now);
+            try env.reconcile(r, timer.read());
         }
         var retry: ?u64 = null;
         var new_commit = false;
         for (env.outputs.items) |o| {
-            if (!o.ready or !o.matches(opts)) continue;
+            if (o.closed or !o.ready or !o.matches(opts)) continue;
             if (o.surface == null) {
                 if (o.retry_at > now) {
                     retry = @min(retry orelse o.retry_at, o.retry_at);
@@ -741,13 +830,16 @@ pub fn run(original_opts: Options, library: pm.Library, input: *Audio, status: *
                 if (frame == null) {
                     frame = input.frame(opts.fps, now);
                     if (opts.cycle_bars) |bars| {
-                        if (library.playlist and library.paths.len > 1 and control.preset != null and
+                        if (control.canRotate(opts, library) and control.preset != null and
                             env.selection(opts).selected and control.bar_tracker.update(input.last_clock, bars))
                         {
                             control.rotatePlaylist(opts, library, &env, r, now);
                         }
                     }
                 }
+                // A beat-triggered switch above can quarantine this output
+                // if rollback failed. Never draw its tentative preset.
+                if (o.closed) continue;
                 try o.render(r, opts, library, frame.?, now, control.preset, control.deck_b);
                 if (shared_control and control.preset == null and o.scene.?.preset.? == .playlist) {
                     // Adopt the first drawable startup choice and its bytes,
@@ -905,4 +997,18 @@ test "post-dispatch selection excludes removed outputs and gates closed layers" 
     try std.testing.expectEqual(1 + Registry.reopen_delay, output.retry_at);
     output.removed = true;
     try std.testing.expectEqual(Registry.Selection{}, env.selection(.{}));
+}
+
+test "singleton mood playlist wakes to restore a manual override even without deck B" {
+    const opts: Options = .{ .cycle_deck_b = true, .cycle_seconds = 5, .mood = .ambient };
+    const library: pm.Library = .{ .playlist = true, .paths = &.{"a.milk"}, .deck_b = "b.milk" };
+    var control: Control = .{};
+    try std.testing.expect(control.canRotate(opts, library));
+    try std.testing.expect(!control.canRotate(.{}, library));
+    control.deck_b = .off;
+    control.preset = .{ .playlist = .{ .index = 0 } };
+    try std.testing.expect(!control.canRotate(opts, library));
+    control.preset = .{ .mashup = "" };
+    try std.testing.expect(control.canRotate(opts, library));
+    try std.testing.expect(!control.canRotate(.{}, library));
 }

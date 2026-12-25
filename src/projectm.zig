@@ -23,14 +23,7 @@ pub const PresetSource = struct {
     data: [:0]const u8,
 };
 
-pub const Mood = enum {
-    ambient,
-    geometric,
-    psychedelic,
-    cyber,
-    organic,
-    minimal,
-};
+pub const Mood = cli.Mood;
 
 const bundled_moods = std.StaticStringMap(Mood).initComptime(.{
     .{ "01-everforest-pulse.milk", .organic },
@@ -100,6 +93,18 @@ fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
     return false;
 }
 
+pub fn filterByMood(a: std.mem.Allocator, names: []const [:0]const u8, mood: Mood) ![]const [:0]const u8 {
+    var filtered: std.ArrayList([:0]const u8) = .empty;
+    errdefer filtered.deinit(a);
+    for (names) |name| {
+        if (presetMood(std.fs.path.basename(name)) == mood) {
+            try filtered.append(a, name);
+        }
+    }
+    if (filtered.items.len == 0) return error.NoMilkPresets;
+    return filtered.toOwnedSlice(a);
+}
+
 pub const Library = struct {
     paths: []const [:0]const u8 = &.{},
     paths_kind: PathKind = .external,
@@ -115,7 +120,7 @@ pub const Library = struct {
         var lib: Library = .{};
         errdefer lib.deinit();
         const needs_bundled_a = opts.preset == null and opts.preset_dir == null and opts.mashup == null and opts.mashup_dir == null;
-        if (needs_bundled_a or opts.deck_b_bundled != null or (opts.live_control and opts.mashup_dir == null)) {
+        if (needs_bundled_a or opts.deck_b_bundled != null or opts.cycle_deck_b or (opts.live_control and opts.mashup_dir == null)) {
             lib.catalog = try bundled(a);
         } else if (opts.live_control) {
             // An explicitly external mashup can still run with no catalog,
@@ -132,7 +137,7 @@ pub const Library = struct {
             lib.deck_b = try selectBundled(bundled_names, name);
             lib.deck_b_kind = .bundled;
         }
-        if (opts.live_control) if (lib.deck_b) |path| {
+        if (opts.live_control or opts.cycle_deck_b) if (lib.deck_b) |path| {
             lib.deck_b_snapshot = .{ .name = path, .data = try readPresetData(a, path, lib.bundledDir(lib.deck_b_kind)) };
         };
         if (opts.preset != null or opts.bundled_preset != null) {
@@ -142,7 +147,11 @@ pub const Library = struct {
         } else if (opts.mashup != null or opts.mashup_dir != null or opts.mashup_seed != null) {
             lib.splice = if (opts.mashup) |paths| try buildSplice(a, paths, null) else try lib.roll(a, opts.mashup_dir, opts.mashup_seed orelse std.crypto.random.int(u64));
         } else {
-            lib.paths = if (opts.preset_dir) |dir| try scanExternal(a, dir) else bundled_names;
+            const scanned = if (opts.preset_dir) |dir| try scanExternal(a, dir) else bundled_names;
+            lib.paths = if (opts.mood) |mood| filterByMood(a, scanned, mood) catch |err| {
+                if (err == error.NoMilkPresets) std.log.err("no presets match mood '{s}'", .{@tagName(mood)});
+                return err;
+            } else scanned;
             lib.playlist = true;
         }
         return lib;
@@ -483,4 +492,33 @@ test "bundled mood classification covers all 48 bundled presets and falls back c
     try std.testing.expectEqual(Mood.psychedelic, presetMood("custom-acid-dream.milk"));
     try std.testing.expectEqual(Mood.minimal, presetMood("custom-chrome-line.milk"));
     try std.testing.expectEqual(Mood.ambient, presetMood("custom-unclassified.milk"));
+}
+
+test "filterByMood keeps exact matching counts for cyber and ambient and handles external paths" {
+    const a = std.testing.allocator;
+    const all = bundled_moods.keys();
+    var names_buf: [48][:0]const u8 = undefined;
+    for (all, 0..) |name, i| names_buf[i] = try a.dupeZ(u8, name);
+    defer for (&names_buf) |n| a.free(n);
+
+    const cyber = try filterByMood(a, &names_buf, .cyber);
+    defer a.free(cyber);
+    try std.testing.expectEqual(@as(usize, 11), cyber.len);
+    for (cyber) |name| try std.testing.expectEqual(Mood.cyber, presetMood(name));
+
+    const ambient = try filterByMood(a, &names_buf, .ambient);
+    defer a.free(ambient);
+    try std.testing.expectEqual(@as(usize, 9), ambient.len);
+    for (ambient) |name| try std.testing.expectEqual(Mood.ambient, presetMood(name));
+
+    const external = [_][:0]const u8{
+        "presets/02-neon-vortex.milk",
+        "presets/03-solar-flare.milk",
+    };
+    const ext_cyber = try filterByMood(a, &external, .cyber);
+    defer a.free(ext_cyber);
+    try std.testing.expectEqual(@as(usize, 1), ext_cyber.len);
+    try std.testing.expectEqualStrings("presets/02-neon-vortex.milk", ext_cyber[0]);
+
+    try std.testing.expectError(error.NoMilkPresets, filterByMood(a, ext_cyber, .ambient));
 }

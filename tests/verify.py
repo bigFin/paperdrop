@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import socket
 import statistics
@@ -1116,7 +1117,17 @@ def check_bundled_catalog(root):
         assert set(entry.keys()) == {"index", "name", "mood"}, entry
         assert entry["index"] == idx and entry["name"] == preset.name and entry["mood"] in valid_moods, entry
     (evidence / "bundled-presets.json").write_text(json_listing.stdout)
-    print(f"listed {len(presets)} installed presets (plain + JSON) without a display or EGL vendor", flush=True)
+    cyber_json = command("--list-bundled-presets-json", "--mood", "cyber", env=env)
+    assert not cyber_json.stderr, cyber_json
+    cyber_entries = json.loads(cyber_json.stdout)
+    expected_cyber = [entry for entry in catalog_json if entry["mood"] == "cyber"]
+    assert len(cyber_entries) == 11 and cyber_entries == expected_cyber, cyber_entries
+    ambient_json = command("--mood", "ambient", "--list-bundled-presets-json", env=env)
+    assert not ambient_json.stderr, ambient_json
+    ambient_entries = json.loads(ambient_json.stdout)
+    expected_ambient = [entry for entry in catalog_json if entry["mood"] == "ambient"]
+    assert len(ambient_entries) == 9 and ambient_entries == expected_ambient, ambient_entries
+    print(f"listed {len(presets)} installed presets (plain + JSON + mood filters: {len(cyber_entries)} cyber, {len(ambient_entries)} ambient) without a display or EGL vendor", flush=True)
 
     for list_flag in ("--list-bundled-presets", "--list-bundled-presets-json"):
         for other in (("--fps", "60"), ("--audio",), ("--export-still-png", "out.png"),
@@ -1124,8 +1135,26 @@ def check_bundled_catalog(root):
             for args in ((list_flag, *other), (*other, list_flag)):
                 conflict = command(*args, env=env, check=False)
                 assert conflict.returncode == 2 and not conflict.stdout and "ConflictingListOptions" in conflict.stderr, conflict
+    bad_mood = command("--list-bundled-presets-json", "--mood", "unknown", env=env, check=False)
+    assert bad_mood.returncode == 2 and not bad_mood.stdout and "InvalidMood" in bad_mood.stderr, bad_mood
+    list_plain_mood = command("--list-bundled-presets", "--mood", "cyber", env=env, check=False)
+    assert list_plain_mood.returncode == 2 and not list_plain_mood.stdout and "ConflictingListOptions" in list_plain_mood.stderr, list_plain_mood
+    mood_fixed = command("--mood", "cyber", "--bundled-preset", "02-neon-vortex.milk", env=env, check=False)
+    assert mood_fixed.returncode == 2 and "ConflictingMoodOptions" in mood_fixed.stderr, mood_fixed
+    cycle_b_alone = command("--cycle-deck-b", env=env, check=False)
+    assert cycle_b_alone.returncode == 2 and "CycleDeckBRequiresAutoCycle" in cycle_b_alone.stderr, cycle_b_alone
+    no_deck_b = command("--cycle-seconds", "5", "--cycle-deck-b", env=env, check=False)
+    assert no_deck_b.returncode == 2 and "CycleDeckBRequiresDeckB" in no_deck_b.stderr, no_deck_b
+    for args, error in (
+        (("--cycle-seconds", "5", "--preset-duration", "1"), "ConflictingCycleOptions"),
+        (("--cycle-bars", "1"), "CycleBarsRequiresBeatClock"),
+        (("--cycle-seconds", "5", "--screensaver", "--export-still-png", "out.png"), "ConflictingCycleOptions"),
+        (("--cycle-seconds", "5", "--render-frames", "320x180", "--duration", "1"), "ConflictingRenderOptions"),
+    ):
+        result = command("--cycle-deck-b", "--deck-b-bundled", "05-cyber-grid.milk", *args, env=env, check=False)
+        assert result.returncode == 2 and not result.stdout and error in result.stderr, result
     assert not (root / "out.png").exists()
-    print("bundled listing (plain + JSON) rejected 28 mixed invocations in both argument orders", flush=True)
+    print("bundled listing (plain + JSON) and mood/cycle-deck-b CLI conflict checks passed", flush=True)
 
     for flag in ("--bundled-preset", "--deck-b-bundled"):
         traversal = command(flag, "../foo.milk", env=env, check=False)
@@ -1167,7 +1196,260 @@ def mashup_sources(name):
     return sources
 
 
+def beat_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def drive_beats(sender, port, seconds, *, playing=True, until=None):
+    start = time.monotonic()
+    while (dt := time.monotonic() - start) < seconds:
+        beat = dt * 2 if playing else 0
+        packet = f"PAPERBEAT/1 120 {beat:.3f} 4 {int(playing)} {time.monotonic_ns()} verify"
+        sender.sendto(packet.encode(), ("127.0.0.1", port))
+        if until is not None and until():
+            return
+        time.sleep(0.04)
+    assert until is None, "expected beat-driven transition did not occur"
+
+
+def check_singleton_mood_control(root):
+    playlist = root / "singleton-mood-controls"
+    playlist.mkdir()
+    eligible = playlist / "03-solar-flare.milk"
+    shutil.copyfile(presets[2], eligible)
+    shutil.copyfile(presets[1], playlist / presets[1].name)  # filtered out
+    name = "singleton-mood-controls"
+    log = evidence / f"{name}.log"
+    eligible_load = f"info: deck A: {eligible}\n"
+    port = beat_port()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, client(
+            name, "--live-control", "--beat-clock", str(port), "--cycle-bars", "1", "--cycle-deck-b",
+            "--preset-dir", playlist, "--mood", "ambient", "--deck-b-bundled", "06-deep-nebula.milk",
+            "--output", "HEADLESS-1", "--fps", "30", control=True) as (p, expect):
+        expect(b"READY")
+
+        def send(verb, seq, value):
+            p.stdin.write(f"{verb} {seq} {value}\n".encode())
+            expect(f"OK {seq}".encode())
+
+        send("PRESET", 1, "02-neon-vortex.milk")
+        drive_beats(sender, port, 8, until=lambda: log.read_text().count(eligible_load) == 2)
+        drive_beats(sender, port, 0.3, playing=False)
+
+        # Reset alternation, then occupy the sole eligible A entry with B.
+        send("DECK_B", 2, "off")
+        send("DECK_B", 3, eligible.name)
+        send("MASHUP", 4, "42")
+        drive_beats(sender, port, 2.8)
+        drive_beats(sender, port, 0.3, playing=False)
+        assert log.read_text().count(eligible_load) == 2, log.read_text()
+
+        send("DECK_B", 5, "off")
+        drive_beats(sender, port, 8, until=lambda: log.read_text().count(eligible_load) == 3)
+        actual_a = [line for line in log.read_text().splitlines() if line.startswith("info: deck A: ")]
+        assert actual_a == [eligible_load.strip(), "info: deck A: 02-neon-vortex.milk", eligible_load.strip(),
+                            "info: deck A: mashup", eligible_load.strip()], actual_a
+    print("singleton mood: next A turn restored PRESET with B active, skipped B's occupied entry, then restored MASHUP with B off", flush=True)
+
+
+def check_failed_restoration_reopen(root):
+    if not (shim := os.environ.get("PAPERDROP_TEST_SHIM")):
+        return
+    catalog = root / "failed-restoration-catalog"
+    catalog.mkdir()
+    red = shader_preset(catalog, "01-red", "float3(0.8,0.1,0.2)")
+    blue = shader_preset(catalog, "02-blue", "float3(0.1,0.2,0.8)")
+    name = "failed-restoration-reopen"
+    log = evidence / f"{name}.log"
+    port = beat_port()
+    env = dict(os.environ, LD_PRELOAD=shim, PD_TEST_FAIL_SMOOTH_LOAD="2", PD_TEST_FAIL_RESTORE="1",
+               PAPERDROP_PRESETS_DIR=str(catalog))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, client(
+            name, "--live-control", "--beat-clock", str(port), "--cycle-bars", "1", "--cycle-deck-b",
+            "--deck-b", presets[6], "--blend-weight", "0", "--fps", "30", env=env, control=True) as (p, expect):
+        expect(b"READY")
+        marker = "fixture: replacement deck drew its first frame"
+        drive_beats(sender, port, 8, until=lambda: marker in log.read_text())
+        drive_beats(sender, port, 0.3, playing=False)
+        trace = log.read_text()
+        sequence = ("injected second-output load failure", "injected first-output restoration failure",
+                    "reopening layer", "fixture: quarantined deck destroyed", f"info: deck A: {red.name}", marker)
+        for entry in sequence:
+            _, separator, trace = trace.partition(entry)
+            assert separator, (entry, log.read_text())
+        assert "fixture: rendered quarantined deck" not in log.read_text(), log.read_text()
+
+        def both_display(label, target):
+            for output_name in ("HEADLESS-1", "HEADLESS-2"):
+                image = evidence / f"{name}-{label}-{output_name}.png"
+
+                def matches():
+                    call(["grim", "-o", output_name, image])
+                    pixels = rgb(image)
+                    offset = 3 * (width * (height // 2) + width // 2)
+                    return all(abs(a - b) <= 1 for a, b in zip(pixels[offset:offset+3], target, strict=True))
+
+                wait_for(matches, timeout=8)
+
+        both_display("restored", (204, 26, 51))
+        p.stdin.write(f"PRESET 1 {blue.name}\n".encode())
+        expect(b"OK 1")
+        both_display("retry", (26, 51, 204))
+        assert log.read_text().count(f"info: deck A: {blue.name}\n") == 3, log.read_text()
+    print("failed restoration: no tentative frame rendered; replacement and survivor showed the committed preset, then both accepted retry", flush=True)
+
+
+def check_mood_and_dual_cycling(root):
+    def loads(name):
+        trace = (evidence / (name + ".log")).read_text()
+        assert "preset_switch_failed" not in trace, trace
+        return [line.removeprefix("info: deck ") for line in trace.splitlines() if line.startswith("info: deck ")]
+
+    def wait_loads(name, expected, timeout=7):
+        deadline = time.monotonic() + timeout
+        while True:
+            actual = loads(name)
+            assert expected[:len(actual)] == actual, (name, expected, actual)
+            if actual == expected:
+                return time.monotonic()
+            assert time.monotonic() < deadline, (name, expected, actual)
+            time.sleep(0.04)
+
+    # A custom directory uses basenames, not the directory's own mood. A
+    # configured Deck B stays fixed unless --cycle-deck-b is passed.
+    local = root / "organic-forest-custom"
+    local.mkdir()
+    for name, preset in (("a-forest.milk", presets[0]), ("b-plain.milk", presets[2]), ("c-plain.milk", presets[5])):
+        shutil.copyfile(preset, local / name)
+    with client("mood-no-matches", "--preset-dir", local, "--mood", "cyber") as (p, expect):
+        expect(b"ERROR NoMilkPresets")
+        assert p.wait(timeout=8) == 1
+    with client("mood-external-live", "--preset-dir", local, "--mood", "ambient", "--preset-duration", "0.4",
+                "--deck-b-bundled", "05-cyber-grid.milk", "--output", "HEADLESS-1", "--fps", "30") as (_, expect):
+        expect(b"READY")
+        expected = ["B: 05-cyber-grid.milk", *(f"A: {local / (letter + '-plain.milk')}" for letter in "bcb")]
+        wait_loads("mood-external-live", expected)
+    print("external mood rotation: no-match failure, ambient-only loop, fixed B without opt-in", flush=True)
+
+    # In a private copy, damage B's next eligible file after startup. B must
+    # skip it without changing A, and A can load it once restored.
+    catalog = root / "r8-catalog"
+    shutil.copytree("presets", catalog)
+    reloadable = "15-retro-oscilloscope.milk"
+    env = {**os.environ, "PAPERDROP_PRESETS_DIR": str(catalog)}
+    name = "cycle-seconds-dual-mood"
+    # The timer is anchored in the startup render iteration, before the
+    # initial shaders compile and READY is reported.
+    started = time.monotonic()
+    with client(name, "--cycle-seconds", "5", "--cycle-deck-b", "--mood", "cyber", "--test-beat",
+                "--deck-b-bundled", "05-cyber-grid.milk", "--blend-mode", "screen", "--output", "HEADLESS-1", "--fps", "30",
+                env=env) as (_, expect):
+        expect(b"READY")
+        expected = ["B: 05-cyber-grid.milk", "A: 02-neon-vortex.milk"]
+        assert loads(name) == expected
+        (catalog / reloadable).write_bytes(b"invalid\0preset\n")
+        elapsed = []
+        for i, entry in enumerate(("A: 11-hyper-tunnel.milk", "B: 21-synth-canyon.milk", "A: " + reloadable), 1):
+            expected.append(entry)
+            elapsed.append(wait_loads(name, expected) - started)
+            assert elapsed[-1] - (elapsed[-2] if i > 1 else 0) >= 4.5, elapsed
+            if i <= 2:
+                path = evidence / f"{name}-turn-{i}.png"
+                call(["grim", "-o", "HEADLESS-1", path])
+                metric(path)
+            if i == 2:
+                shutil.copyfile(Path("presets") / reloadable, catalog / reloadable)
+    print(f"timed mood/dual rotation: {expected}; ticks at {[round(t, 2) for t in elapsed]}s; bad B candidate skipped and restored", flush=True)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    name = "cycle-bars-dual-mood"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, client(
+            name, "--beat-clock", str(port), "--cycle-bars", "1", "--cycle-deck-b", "--mood", "ambient",
+            "--deck-b-bundled", "06-deep-nebula.milk", "--output", "HEADLESS-1", "--fps", "30",
+            "--live-control", control=True) as (p, expect):
+        expect(b"READY")
+        expected = ["B: 06-deep-nebula.milk", "A: 03-solar-flare.milk"]
+
+        def drive(seconds, playing, entries=()):
+            expected.extend(entries)
+            start = time.monotonic()
+            while (dt := time.monotonic() - start) < seconds:
+                # Start each phase at beat 0; a new transport anchor has no
+                # already-passed bar to act on. Allow two seconds per bar so
+                # cold software shader compilation fits between boundaries.
+                beat = dt * 2 if playing else 0
+                packet = f"PAPERBEAT/1 120 {beat:.3f} 4 {int(playing)} {time.monotonic_ns()} verify"
+                sender.sendto(packet.encode(), ("127.0.0.1", port))
+                actual = loads(name)
+                assert expected[:len(actual)] == actual, (expected, actual)
+                if playing and actual == expected:
+                    assert dt >= 3.7, (dt, actual)
+                    return
+                time.sleep(0.04)
+            assert not playing and loads(name) == expected, (expected, loads(name))
+
+        drive(2.3, False)
+        drive(10, True, ("A: 10-aurora-warp.milk", "B: 14-molten-amber.milk"))
+        drive(0.3, False)
+        p.stdin.write(b"DECK_B 1 off\n")
+        expect(b"OK 1")
+        drive(10, True, ("A: 14-molten-amber.milk", "A: 18-starlight-warp.milk"))
+        drive(0.3, False)
+        p.stdin.write(b"DECK_B 2 28-aurora-waves.milk\n")
+        expect(b"OK 2")
+        expected.append("B: 28-aurora-waves.milk")
+        drive(10, True, ("A: 37-solar-prominence.milk", "B: 45-solar-corona.milk"))
+    print(f"beat mood/dual rotation paused, continued A-only after B off, then resumed alternating: {expected}", flush=True)
+
+    if shim := os.environ.get("PAPERDROP_TEST_SHIM"):
+        # The one-entry A playlist has no alternate, but B still gets a turn.
+        # Reject its first smooth switch on output 2, after removing the
+        # external startup B file. Rollback must use the original snapshot.
+        singleton = root / "single-deck-a"
+        singleton.mkdir()
+        initial_a = singleton / "03-solar-flare.milk"
+        initial_b = root / "external-startup-b.milk"
+        shutil.copyfile(presets[2], initial_a)
+        shutil.copyfile(presets[6], initial_b)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        name = "cycle-bars-dual-rollback"
+        env = dict(os.environ, LD_PRELOAD=shim, PD_TEST_FAIL_SMOOTH_LOAD="2", PD_TEST_PRESET_BYTES="1")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, client(
+                name, "--beat-clock", str(port), "--cycle-bars", "1", "--cycle-deck-b", "--mood", "ambient",
+                "--preset-dir", singleton, "--deck-b", initial_b, "--fps", "30", env=env) as (_, expect):
+            expect(b"READY")
+            initial_b.unlink()
+            start = time.monotonic()
+            while (dt := time.monotonic() - start) < 8:
+                packet = f"PAPERBEAT/1 240 {dt * 4:.3f} 4 1 {time.monotonic_ns()} verify"
+                sender.sendto(packet.encode(), ("127.0.0.1", port))
+                trace = (evidence / (name + ".log")).read_text()
+                if trace.count("info: deck B: 10-aurora-warp.milk\n") == 2:
+                    break
+                time.sleep(0.04)
+            before, after = trace.split("injected second-output load failure\n")
+            byte_signatures = [line for line in before.splitlines() if line.startswith("fixture source:")]
+            startup_bytes = byte_signatures[0]
+            assert startup_bytes != byte_signatures[-1], trace
+            assert after.startswith(startup_bytes + f"\ninfo: deck B: {initial_b}\n"), trace
+            actual = [line for line in trace.splitlines() if line.startswith("info: deck ")]
+            assert actual == ([f"info: deck B: {initial_b}", f"info: deck A: {initial_a}"] * 2 +
+                              ["info: deck B: 06-deep-nebula.milk", f"info: deck B: {initial_b}"] +
+                              ["info: deck B: 10-aurora-warp.milk"] * 2), trace
+
+        print("dual rotation rollback: second output rejected smooth load; restored deleted startup B by snapshot and advanced both outputs", flush=True)
+
+
 def exercise(root, linked_dir):
+    check_singleton_mood_control(root)
+    check_failed_restoration_reopen(root)
+    check_mood_and_dual_cycling(root)
     check_helpers(root, evidence, client)
     check_runtime_faults(root)
     swatches = check_blend_math(root)
