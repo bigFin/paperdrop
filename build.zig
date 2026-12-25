@@ -32,6 +32,20 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addImport("wayland", wayland);
+    // Use only PipeWire headers. The per-app capture worker loads the library
+    // at runtime and no other audio/render path depends on it.
+    const pw_cflags = b.run(&.{ "pkg-config", "--cflags", "libpipewire-0.3" });
+    var pw_flags = std.mem.tokenizeAny(u8, pw_cflags, " \r\n\t");
+    var flags: std.ArrayList([]const u8) = .empty;
+    while (pw_flags.next()) |flag| {
+        flags.append(b.allocator, flag) catch @panic("out of memory");
+        // A header search path in DWARF or __FILE__ can retain the Nix dev
+        // output and its runtime library even without any dynamic dependency.
+        if (std.mem.startsWith(u8, flag, "-I/")) {
+            flags.append(b.allocator, b.fmt("-ffile-prefix-map={s}=/usr/include", .{flag[2..]})) catch @panic("out of memory");
+        }
+    }
+    exe.root_module.addCSourceFile(.{ .file = b.path("src/audio_app.c"), .flags = flags.items });
     exe.linkLibC();
     exe.linkSystemLibrary("wayland-client");
     exe.linkSystemLibrary("wayland-egl");

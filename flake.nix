@@ -29,8 +29,14 @@
       };
       pkgs = env.pkgs;
 
+      projectm = pkgs.libprojectm.overrideAttrs (old: {
+        patches = (old.patches or []) ++ [./patches/projectm-4.1.8-time-scale.patch];
+      });
+
       # Deps that need to be present when we run 'zig build'
       zigBuildDeps = with env.pkgs; [
+        pkg-config
+        pipewire.dev
         wayland-protocols
         wayland-scanner
       ];
@@ -39,7 +45,7 @@
         wayland
         libglvnd
         libpng
-        libprojectm
+        projectm
       ];
       appDeps = zigBuildDeps ++ runtimeDeps;
     in
@@ -54,6 +60,7 @@
 
           # Packages required for linking
           buildInputs = runtimeDeps;
+          disallowedRequisites = [pkgs.pipewire pkgs.pipewire.dev];
 
           # We're linking against stuff like libwayland-client.so so we need the system
           # libc

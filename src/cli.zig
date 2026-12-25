@@ -5,12 +5,14 @@ const effects = @import("effects.zig");
 const bounded = effects.bounded;
 const audio = @import("audio.zig");
 const beat_clock = @import("beat_clock.zig");
+const motion = @import("motion.zig");
 
 pub const usage =
     \\paperdrop [--output NAME] [--fps 1..240] [--screensaver [--dismiss-on-input]]
     \\  [--preset PATH | --bundled-preset FILENAME | --preset-dir DIR |
     \\   --mashup MOTION,OVERLAYS,WARP,COMP | --mashup-dir DIR [--mashup-seed U64] |
     \\   --mashup-seed U64] [--mood ambient|cyber|geometric|minimal|organic|psychedelic]
+    \\  [--milk2 PATH] [--speed 0.25..3.0]
     \\  [--preset-duration SECONDS | --cycle-seconds 5..86400 | --cycle-bars 1..64] [--cycle-deck-b]
     \\  [--deck-b PATH | --deck-b-bundled FILENAME]
     \\  [--blend-mode mix|add|screen|multiply|difference|luma-key|wipe|radial-split|beat-crossfade|spiral-wipe|
@@ -18,9 +20,11 @@ pub const usage =
     \\  [--blend-weight 0..1] [--kaleidoscope 1|2|4|6] [--hue-shift DEGREES]
     \\  [--bloom 0..1] [--vignette 0..1] [--chromatic 0..1] [--mirror off|horizontal|vertical|quad]
     \\  [--saturation 0..2] [--brightness 0..2] [--beat-sensitivity FLOAT]
-    \\  [--audio [--audio-source desktop|mic] | --test-beat] [--beat-clock [PORT]]
+    \\  [--audio [--audio-source desktop|mic] [--audio-app NAME] | --test-beat] [--beat-clock [PORT]]
+    \\  [--hardcut off|soft|medium|punchy] [--hardcut-cooldown 0.5..60]
     \\  [--status-fd FD [--live-control] | --export-still-png PATH [--width PX] [--height PX] [--frames N]]
     \\paperdrop --export-mashup PATH (--mashup MOTION,OVERLAYS,WARP,COMP | --mashup-dir DIR [--mashup-seed U64] | --mashup-seed U64)
+    \\paperdrop --export-milk2 PATH (--milk2 PATH | Deck A and Deck B options) [--blend-mode MODE] [--blend-weight 0..1]
     \\paperdrop --preview-live [preset and compositor options] [--width PX] [--height PX] [--fps 1..60] [--frames N] [--test-beat | --beat-clock [PORT]]
     \\  Live preview writes top-down RGBA8 to stdout (default 384x216 at 24 fps); no audio capture.
     \\paperdrop --render-frames WxH [preset and compositor options] [--fps 1..240]
@@ -63,10 +67,18 @@ pub const Options = struct {
     mashup: ?[4][]const u8 = null,
     mashup_dir: ?[]const u8 = null,
     mashup_seed: ?u64 = null,
+    milk2: ?[]const u8 = null,
+    export_milk2: ?[]const u8 = null,
+    blend_override: bool = false,
+    weight_override: bool = false,
+    speed: f32 = 1,
+    hardcut: motion.Hardcut = .off,
+    hardcut_cooldown: ?f64 = null,
     beat_sensitivity: f32 = 1,
     fx: effects.Settings = .{},
     audio: bool = false,
     audio_source: audio.Source = .desktop,
+    audio_app: ?[]const u8 = null,
     test_beat: bool = false,
     beat_clock: ?u16 = null,
     output: ?[]const u8 = null,
@@ -181,10 +193,19 @@ pub const Options = struct {
                 opts.mashup_dir = value;
             } else if (eq(u8, key, "--mashup-seed")) {
                 opts.mashup_seed = try std.fmt.parseInt(u64, value, 10);
+            } else if (eq(u8, key, "--milk2")) {
+                opts.milk2 = value;
+            } else if (eq(u8, key, "--speed")) {
+                opts.speed = try motion.parseSpeed(value);
+            } else if (eq(u8, key, "--hardcut")) {
+                opts.hardcut = try motion.parseHardcut(value);
+            } else if (eq(u8, key, "--hardcut-cooldown")) {
+                opts.hardcut_cooldown = try bounded(f64, value, 0.5, 60);
             } else if (eq(u8, key, "--beat-sensitivity")) {
                 opts.beat_sensitivity = try effects.beat(value);
             } else if (eq(u8, key, "--blend-mode")) {
                 opts.fx.blend = std.meta.stringToEnum(effects.Blend, value) orelse return error.InvalidBlendMode;
+                opts.blend_override = true;
             } else if (eq(u8, key, "--blend-weight")) {
                 weight = try bounded(f32, value, 0, 1);
             } else if (eq(u8, key, "--bloom")) {
@@ -206,6 +227,9 @@ pub const Options = struct {
             } else if (eq(u8, key, "--audio-source")) {
                 source_set = true;
                 opts.audio_source = std.meta.stringToEnum(audio.Source, value) orelse return error.InvalidAudioSource;
+            } else if (eq(u8, key, "--audio-app")) {
+                if (!audio.validAppName(value)) return error.InvalidAudioApp;
+                opts.audio_app = value;
             } else if (eq(u8, key, "--output")) {
                 opts.output = value;
             } else if (eq(u8, key, "--fps")) {
@@ -219,6 +243,8 @@ pub const Options = struct {
                 opts.still = value;
             } else if (eq(u8, key, "--export-mashup")) {
                 opts.export_mashup = value;
+            } else if (eq(u8, key, "--export-milk2")) {
+                opts.export_milk2 = value;
             } else if (eq(u8, key, "--render-frames")) {
                 if (render_size != null) return error.InvalidRenderSize;
                 const split = std.mem.indexOfScalar(u8, value, 'x') orelse return error.InvalidRenderSize;
@@ -244,6 +270,8 @@ pub const Options = struct {
         }
         if (opts.mashup_seed != null and opts.mashup_dir == null) selections += 1;
         if (selections > 1 or (opts.deck_b != null and opts.deck_b_bundled != null)) return error.ConflictingPresetOptions;
+        if (opts.milk2 != null and (selections != 0 or opts.mood != null or opts.autoCycle() or opts.cycle_deck_b or
+            opts.deck_b != null or opts.deck_b_bundled != null or opts.export_mashup != null)) return error.ConflictingMilk2Options;
         if (opts.cycle_seconds != null and opts.cycle_bars != null) return error.ConflictingCycleOptions;
         if (opts.cycle_bars != null and opts.beat_clock == null) return error.CycleBarsRequiresBeatClock;
         if (opts.cycle_deck_b and !opts.autoCycle()) return error.CycleDeckBRequiresAutoCycle;
@@ -266,6 +294,16 @@ pub const Options = struct {
         if (opts.live_control and opts.status_fd == null) return error.LiveControlRequiresStatusFd;
         if (opts.cycle_deck_b and opts.deck_b == null and opts.deck_b_bundled == null and !opts.live_control) return error.CycleDeckBRequiresDeckB;
         const wayland_options = opts.status_fd != null or opts.output != null or opts.screensaver;
+        const offline = opts.render_frames or opts.still != null or opts.preview_live or opts.export_mashup != null or opts.export_milk2 != null;
+        if (opts.audio_app != null and (!opts.audio or opts.audio_source == .mic or opts.test_beat or offline)) return error.ConflictingAudioAppOptions;
+        if (opts.hardcut != .off and (offline or opts.milk2 != null or opts.preset != null or opts.bundled_preset != null or
+            opts.mashup != null or opts.mashup_dir != null or opts.mashup_seed != null or
+            !(opts.audio or opts.test_beat or opts.beat_clock != null))) return error.HardcutRequiresLivePlaylistAndBeat;
+        if (opts.export_milk2 != null) {
+            if (wayland_options or opts.render_frames or opts.still != null or opts.preview_live or opts.export_mashup != null or
+                opts.audio or opts.test_beat or opts.beat_clock != null or opts.autoCycle()) return error.ConflictingExportOptions;
+            if (opts.milk2 == null and opts.deck_b == null and opts.deck_b_bundled == null) return error.Milk2RequiresBothDecks;
+        }
         if (opts.still != null and wayland_options) return error.ConflictingExportOptions;
         if (opts.export_mashup != null) {
             if (wayland_options or opts.still != null or opts.preview_live or opts.audio or opts.beat_clock != null) return error.ConflictingExportOptions;
@@ -278,6 +316,7 @@ pub const Options = struct {
         opts.width = width orelse if (opts.preview_live) 384 else 1280;
         opts.height = height orelse if (opts.preview_live) 216 else 720;
         opts.fx.weight = weight orelse (if (opts.deck_b != null or opts.deck_b_bundled != null) @as(f32, 0.5) else 0);
+        opts.weight_override = weight != null;
         return opts;
     }
 };
@@ -324,6 +363,28 @@ test "CLI chooses silent defaults and enables blend weight only with a second de
     try std.testing.expectEqual(@as(u32, 60), defaults.fps);
     const dual = try Options.parse(&.{ "--deck-b", "b.milk", "--blend-mode", "luma-key", "--hue-shift", "-45", "--test-beat" });
     try std.testing.expect(dual.test_beat and dual.fx.weight == 0.5 and dual.fx.blend == .@"luma-key" and dual.fx.hue == 315);
+}
+
+test "CLI enforces milk2 selectors, app capture privacy, and live hardcut settings" {
+    const milk = [_][]const u8{ "--milk2", "pair.milk2" };
+    for ([_][2][]const u8{
+        .{ "--preset", "a.milk" },   .{ "--bundled-preset", "a.milk" }, .{ "--preset-dir", "a" },
+        .{ "--mashup-dir", "a" },    .{ "--mashup-seed", "123" },       .{ "--mashup", "a,b,c,d" },
+        .{ "--mood", "ambient" },    .{ "--deck-b", "b.milk" },         .{ "--deck-b-bundled", "b.milk" },
+        .{ "--cycle-seconds", "5" },
+    }) |conflict| try std.testing.expectError(error.ConflictingMilk2Options, Options.parse(&(milk ++ conflict)));
+    const pair = try Options.parse(&(milk ++ [_][]const u8{ "--blend-mode", "mix", "--blend-weight", "0", "--export-milk2", "out.milk2" }));
+    try std.testing.expect(pair.blend_override and pair.weight_override and pair.fx.weight == 0 and pair.fx.blend == .mix);
+    try std.testing.expectError(error.Milk2RequiresBothDecks, Options.parse(&.{ "--export-milk2", "out.milk2" }));
+    const app = [_][]const u8{ "--audio-app", "Synth" };
+    try std.testing.expectError(error.ConflictingAudioAppOptions, Options.parse(&app));
+    try std.testing.expectError(error.ConflictingAudioAppOptions, Options.parse(&(app ++ [_][]const u8{ "--audio", "--audio-source", "mic" })));
+    try std.testing.expectError(error.ConflictingAudioAppOptions, Options.parse(&(app ++ [_][]const u8{ "--audio", "--export-still-png", "out.png" })));
+    try std.testing.expectEqualStrings("Synth", (try Options.parse(&(app ++ [_][]const u8{"--audio"}))).audio_app.?);
+    const active = try Options.parse(&.{ "--test-beat", "--hardcut", "punchy", "--hardcut-cooldown", "0.5", "--speed", "3", "--cycle-seconds", "5" });
+    try std.testing.expect(active.hardcut == .punchy and active.hardcut_cooldown.? == 0.5 and active.speed == 3);
+    try std.testing.expectError(error.HardcutRequiresLivePlaylistAndBeat, Options.parse(&.{ "--hardcut", "soft" }));
+    try std.testing.expectError(error.OutOfRange, Options.parse(&.{ "--hardcut-cooldown", "60.01" }));
 }
 
 test "CLI rejects ambiguous audio, preset and export inputs" {

@@ -23,6 +23,9 @@ nix build .
   --test-beat --export-still-png preview.png
 ./result/bin/paperdrop --mashup-seed 42 --test-beat --export-still-png mashup.png
 ./result/bin/paperdrop --mashup-seed 42 --export-mashup mashup.milk
+./result/bin/paperdrop --milk2 pair.milk2 --speed 0.5
+./result/bin/paperdrop --mashup-seed 42 --deck-b-bundled 07-kaleido-lotus.milk --export-milk2 pair.milk2
+./result/bin/paperdrop --audio --audio-app Firefox --hardcut medium
 ./result/bin/paperdrop --preview-live --bundled-preset 10-aurora-warp.milk \
   --deck-b-bundled 07-kaleido-lotus.milk --blend-mode beat-crossfade \
   --bloom 0.6 --test-beat --frames 6 > preview.rgba-stream
@@ -46,6 +49,24 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   be resolved or goes away, the visualizer continues without audio, never with
   a fallback microphone. To record the default source, explicitly opt in with
   `--audio --audio-source mic`.
+- `--audio --audio-app NAME` captures only a matching PipeWire playback
+  stream in live Wayland mode, not the desktop monitor or microphone. It
+  loads `libpipewire-0.3.so.0` only for app capture. If the system loader
+  cannot find it, PaperDrop looks in `../lib` beside the real `pw-record`
+  executable on `PATH`. Names are 1 to 255 UTF-8 bytes with no
+  control characters. Matching uses the app name, process binary, or node
+  name. An exact case-insensitive match wins over a substring, with ties
+  broken by the lowest PipeWire object serial. Paperdrop pins that playback
+  stream until it disappears. Discovery and capture share a single server
+  connection, so a daemon restart cannot reuse an old target on a new
+  connection. PaperDrop supplies zero PCM while waiting for a match and
+  never falls back to another source. PaperDrop also stays silent if
+  `PIPEWIRE_NODE` is set (even if empty), or if `PIPEWIRE_PROPS` or
+  `PIPEWIRE_AUTOCONNECT` is nonempty. Remove those routing overrides before
+  launching app capture. This option cannot
+  be used with `--audio-source mic`, `--test-beat`, headless preview, or file
+  export. With `--beat-clock`, the clock still drives blend timing but does
+  not inject PCM into app capture.
 - `--beat-clock [PORT]` opens a loopback-only UDP receiver on `127.0.0.1`
   (default port `41920`, valid ports `1024..65535`) for `PAPERBEAT/1` transport
   clock packets (`PAPERBEAT/1 <bpm> <beat_pos> <quantum> <playing:0|1> <ts_ns> [source]`
@@ -96,6 +117,13 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   each other, with `--preset-duration`, with a fixed Deck A preset or mashup,
   or with offline export and preview modes. When omitted, existing behavior is
   unchanged.
+- `--hardcut off|soft|medium|punchy` adds instant Deck A switches on rising
+  audio energy in a live playlist. It requires `--audio`, `--test-beat`, or
+  `--beat-clock`. It is off by default. `soft` needs a larger energy spike
+  than `medium` or `punchy`. Their minimum gaps are 4, 2, and 1 seconds,
+  respectively. `--hardcut-cooldown 0.5..60` overrides the gap in wall-clock
+  seconds. Cuts use the active mood-filtered playlist and skip the current
+  Deck B preset. Explicit seconds and bars keep their own rotation schedules.
 - `--mashup motion.milk,overlays.milk,warp.milk,comp.milk` takes each domain
   from its named file. `--mashup-seed 42` picks the four sources reproducibly
   from the sorted bundled catalog; they may repeat. Add `--mashup-dir DIR`
@@ -123,6 +151,49 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   to darken the edges and `--chromatic 0..1` for beat-sensitive color separation.
   Both default to zero. Mirror, bloom, vignette, chromatic,
   kaleidoscope, and color grade work with either one or two decks.
+- `--speed 0.25..3.0` scales compositor and preset animation time. The default
+  `1.0` keeps the original clock. A live speed change does not reset the
+  animation clock. At non-default speeds PNG and offline rendering advance
+  preset time by the output frame step. Speed does not change output FPS,
+  audio playback/capture, beat-clock transport, or playlist schedules. Nix
+  builds include a projectM 4.1.8 timing patch. When using an unpatched system
+  library, speed `1.0` still works and other values report an error.
+
+## Double-preset files
+
+`--milk2 PATH` loads the two embedded `.milk` presets as Deck A and Deck B.
+It works in Wayland, `--preview-live`, `--export-still-png`, and
+`--render-frames`. Do not combine it with other preset sources, `--mood`, or
+`--cycle-*`. Each explicit `--blend-mode` or `--blend-weight` overrides only
+its corresponding file value.
+
+The importer handles LF and CRLF and skips optional sprite blocks. It limits
+each embedded preset to 8 MiB and the container to 16 MiB plus 64 KiB.
+Progress defaults to 0.5 and is clamped to 0..1. A negative direction, or
+`reverse`/`inverted`, makes the effective weight `1 - progress`. The decks
+do not swap, and a direction flag does not reverse the animation clock.
+The `random_1` through `random_5` values are preserved on export but do not
+alter the Paperdrop blend. Paperdrop recognizes its own 14 blend names and
+maps these container patterns to its closest modes:
+
+| Pattern names | Paperdrop mode |
+| --- | --- |
+| `zoom` | `radial-split` |
+| `side`, `horizontal`, `vertical`, `curtain`, `lineshorizontal`, `linesvertical` | `wipe` |
+| `snail`, `snail2`, `snail3`, `clock` | `spiral-wipe` |
+| `wave` | `wave-wipe` |
+| `cercle`, `donuts`, `bubbles`, `nuclear` | `ring-burst` |
+| `stars`, `stars2`, `cross`, `cross2`, `triangle`, `arrow`, `square` | `kaleido-merge` |
+| `plasma`, `plasma2`, `plasma3`, `patches`, `checkerboard`, `corner`, `cisor` | `luma-mask` |
+| Unknown names | `mix` |
+
+`--export-milk2 PATH` saves the selected Deck A and Deck B, blend mode, and
+weight, then exits without opening graphics or audio. Supply a Deck B
+selector or `--milk2`. If Deck A is a playlist, the export uses its first
+entry. Export uses the mapped pattern names where available and native
+Paperdrop names for the other modes, so all 14 reimport without loss. Like
+`--export-mashup`, it atomically creates or replaces a
+regular file and refuses symlinks, directories, and special files.
 
 ## Headless live preview
 
@@ -151,8 +222,8 @@ Stdout starts with `paperdrop-render/1 <width> <height> <fps> <total_frames> rgb
 followed by top-to-bottom RGBA8 frames with no separators. Use `--raw-rgba`
 to omit the header when piping to an encoder. Logs go to stderr. Closing
 the pipe exits cleanly. The compositor uses `frame / fps` for its time and
-the WAV peak for each frame; libprojectM still owns timing inside its
-individual presets.
+the WAV peak for each frame. At non-default `--speed`, both the compositor
+and projectM use the scaled frame time.
 
 ~~~sh
 paperdrop --render-frames 320x180 --fps 30 --audio-wav kick.wav --raw-rgba \
@@ -180,16 +251,23 @@ blocked for two seconds during that drain, Paperdrop exits anyway.
 
 | Command | Effect |
 | --- | --- |
-| `FX 1 bloom=0.7 mirror=quad` | Update only the named controls. The keys are `blend`, `weight`, `kaleido`, `mirror`, `bloom`, `vignette`, `chromatic`, `hue`, `sat`, `bright`, and `beat`. Values use the same ranges and modes as the corresponding flags. An invalid update changes nothing. |
+| `FX 1 bloom=0.7 mirror=quad` | Update only the named controls. The keys are `blend`, `weight`, `kaleido`, `mirror`, `bloom`, `vignette`, `chromatic`, `hue`, `sat`, `bright`, `beat`, `speed`, and `hardcut`. Values use the same ranges and modes as the corresponding flags. An invalid update changes nothing. |
 | `BLEND 5 kaleido-merge` | Hot-swap the dual-deck blend mode (`mix`, `add`, `screen`, `multiply`, `difference`, `luma-key`, `wipe`, `radial-split`, `beat-crossfade`, `spiral-wipe`, `luma-mask`, `kaleido-merge`, `wave-wipe`, or `ring-burst`) in place without restarting decks, surfaces, or audio, keeping the current blend weight and post-FX. |
 | `NEXT 2` / `PREV 3` | Soft-switch Deck A around the active playlist. A single selected preset or startup mashup returns `NoPlaylist`. |
 | `MASHUP 4 99` | Soft-switch Deck A to a four-way splice from the pinned bundled catalog or the active `--mashup-dir`, seeded with an unsigned 64-bit decimal. This keeps the playlist position if one is active. |
 | `PRESET 10 23-golden-spiral.milk` | Soft-switch Deck A to a basename from the pinned bundled catalog. If that catalog is the active playlist, the new preset becomes the playlist position. |
 | `DECK_B 11 19-everforest-canopy.milk` / `DECK_B 13 off` | Load or replace a bundled preset on Deck B, or stop compositing Deck B. This keeps the current `FX` settings, including blend mode and weight. |
+| `COLOR_ROLL 14 42` | Set a repeatable hue, saturation, and brightness grade using the unsigned 64-bit decimal seed. Other effects are untouched. |
+| `COLOR_UNDO 15` | Restore the grade before the last color roll. Returns `ERR 15 NoColorUndo` if empty. |
+| `UNDO 16` | Soft-switch Deck A back to its previous preset or mashup and restore the playlist position. Returns `ERR 16 NoUndo` if empty. |
 
 Commands keep the Wayland surfaces, projectM decks, and audio capture running.
 If the selected output is absent, a preset command records the selection for
 when the output returns; shader compilation still requires a renderable output.
+The two undo histories are separate and retain the last 16 entries each.
+`NEXT`, `PREV`, `MASHUP`, `PRESET`, and automatic Deck A switches record the
+prior Deck A selection. `COLOR_ROLL` records the prior grade. Undo does not
+record a new entry or change Deck B.
 If a mood-filtered playlist has just one preset, the next automatic Deck A turn
 restores it after a manual `PRESET` or `MASHUP`, unless Deck B is using it.
 
@@ -199,15 +277,19 @@ restores it after a manual `PRESET` or `MASHUP`, unless Deck B is using it.
 nix develop -c zig build test
 nix build .
 nix flake check
-# Requires sway, swaymsg, grim, wtype, ImageMagick, strace, ffmpeg, ffprobe and dbus-run-session on PATH.
+# Requires sway, swaymsg, grim, wtype, ImageMagick, strace, ffmpeg, ffprobe, cc and dbus-run-session on PATH.
 dbus-run-session -- python3 tests/verify.py ./result/bin/paperdrop /tmp/opencode/paperdrop-evidence
 ~~~
 
-Optional audio routing check (needs PipeWire and WirePlumber tools on your
-`PATH`). It uses private daemons and virtual nodes, not physical audio devices.
+Optional audio routing check (needs the PipeWire and WirePlumber tools, Sway,
+and the C compiler and headers from `nix develop`). It uses private daemons,
+virtual nodes, and synthetic playback, not physical audio devices. The test
+monitors link creation across daemon restarts and forces the same target
+serial to be reused by a virtual microphone or sink while a capture call is
+paused.
 
 ~~~sh
-dbus-run-session -- python3 tests/verify-pipewire.py ./result/bin/paperdrop
+nix develop -c dbus-run-session -- python3 tests/verify-pipewire.py ./result/bin/paperdrop /tmp/opencode/paperdrop-pipewire-evidence
 ~~~
 
 The Sway fixture also checks helper lifetime and both audio modes for every

@@ -13,6 +13,7 @@ const AudioFrame = @import("audio.zig").Frame;
 const Options = @import("cli.zig").Options;
 const beat_clock = @import("beat_clock.zig");
 const protocol = @import("control.zig");
+const motion = @import("motion.zig");
 // Zig 0.15.2's std.posix.POLL omits the Linux read-half-close bit.
 const poll_rdhup: i16 = @cImport({
     @cDefine("_GNU_SOURCE", "1");
@@ -244,7 +245,7 @@ const Output = struct {
         const factor = o.scale120();
         return .{ .w = @intCast((o.width * factor + 60) / 120), .h = @intCast((o.height * factor + 60) / 120) };
     }
-    fn render(o: *Output, r: gl.Egl, opts: Options, library: pm.Library, frame: AudioFrame, now: u64, initial: ?gl.Preset, deck_b: gl.DeckB) !void {
+    fn render(o: *Output, r: gl.Egl, opts: Options, library: pm.Library, frame: AudioFrame, now: u64, visual_time: f32, initial: ?gl.Preset, deck_b: gl.DeckB) !void {
         const size = o.bufferSize();
         if (o.dirty) {
             if (o.viewport) |vp| vp.setDestination(@intCast(o.width), @intCast(o.height)) else o.surface.?.setBufferScale(@intCast(o.scale));
@@ -266,7 +267,7 @@ const Output = struct {
             o.scene = try gl.Scene.init(opts, library);
             o.scene.?.deck_b = deck_b;
         }
-        try o.scene.?.draw(size, frame, now, initial);
+        try o.scene.?.drawVisual(size, frame, now, visual_time, initial);
         try r.swap(o.egl);
     }
     fn closeLayer(o: *Output, r: gl.Egl) !void {
@@ -477,6 +478,11 @@ const Control = struct {
     next_cycle_b: bool = false,
     next_switch: ?u64 = null,
     bar_tracker: beat_clock.BarTracker = .{},
+    onsets: motion.Onsets = .{},
+    color_history: motion.History(motion.Grade) = .{},
+    preset_history: motion.History(Saved) = .{},
+    clock: motion.Clock = .{},
+    record_history: bool = false,
     input_closed: bool = false,
     eof: bool = false,
     drain_until: ?u64 = null,
@@ -540,7 +546,7 @@ const Control = struct {
             if (eq(u8, name, deck_a_name) or eq(u8, name, deck_b_name)) continue;
             attempted = true;
             const preset = library.readBundled(alloc, name) catch continue;
-            self.switchTo(.{ .b = .{ .bundled = preset } }, env, r) catch {
+            self.switchTo(.{ .b = .{ .bundled = preset } }, env, r, true, .replace) catch {
                 alloc.free(preset.data);
                 continue;
             };
@@ -576,9 +582,11 @@ const Control = struct {
         if (library.paths.len == 1) {
             if (!self.restoreSingleton(opts, library) or
                 eq(u8, std.fs.path.basename(library.paths[0]), self.deckBName(library))) return;
-            self.switchPlaylist(library, 0, env, r) catch {
+            self.switchPlaylist(library, 0, env, r, true) catch {
                 std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
+                return;
             };
+            self.onsets.last_switch = now;
             return;
         }
         const deck_b_name = if (alternating) self.deckBName(library) else "";
@@ -589,23 +597,74 @@ const Control = struct {
             const name = std.fs.path.basename(library.paths[candidate]);
             if (alternating and (eq(u8, name, deck_a_name) or eq(u8, name, deck_b_name))) continue;
             attempted = true;
-            self.switchPlaylist(library, candidate, env, r) catch continue;
+            self.switchPlaylist(library, candidate, env, r, true) catch continue;
+            self.onsets.last_switch = now;
             return;
         }
         if (attempted) std.log.warn("preset rotation: no preset could be loaded; retrying after the configured interval", .{});
     }
 
+    fn hardcut(self: *Control, opts: Options, library: pm.Library, env: *Registry, r: gl.Egl, energy: f32, now: u64) void {
+        if (!library.playlist or self.preset == null) return;
+        if (!self.onsets.update(opts.hardcut, opts.hardcut_cooldown, energy, now) or !env.selection(opts).selected) return;
+        const deck_b_name = self.deckBName(library);
+        const deck_a_name = self.deckAName(library);
+        for (1..library.paths.len + 1) |step| {
+            const candidate = (self.cursor + step) % library.paths.len;
+            const name = std.fs.path.basename(library.paths[candidate]);
+            if (eq(u8, name, deck_a_name) or eq(u8, name, deck_b_name)) continue;
+            self.switchPlaylist(library, candidate, env, r, false) catch continue;
+            self.onsets.last_switch = now;
+            // Explicit seconds/bars keep their own schedule. The implicit
+            // playlist timer gives the new preset a fresh full duration.
+            if (!opts.autoCycle()) self.resetTimer(opts, now);
+            std.log.info("hardcut deck A: {s}", .{name});
+            return;
+        }
+    }
+
+    const Saved = struct { preset: gl.Preset, cursor: usize };
+    const HistoryAction = enum { replace, record, undo };
+
     fn deinit(self: *Control) void {
-        self.freePreset();
+        if (self.preset) |old| freePreset(old);
+        while (self.preset_history.pop()) |old| freePreset(old.preset);
         if (self.deck_b == .bundled) alloc.free(self.deck_b.bundled.data);
     }
 
-    fn freePreset(self: *Control) void {
-        if (self.preset) |old| switch (old) {
+    fn freePreset(old: gl.Preset) void {
+        switch (old) {
             .mashup => |data| alloc.free(data),
             .bundled => |preset| alloc.free(preset.data),
             .playlist => |entry| if (entry.data) |data| alloc.free(data),
+        }
+    }
+
+    fn adopt(self: *Control, scene: *gl.Scene) !void {
+        // Startup playlist bytes are already scene-owned. Mashup and milk2
+        // startup bytes belong to the library arena, so snapshot them here.
+        self.preset = switch (scene.preset.?) {
+            .playlist => |entry| blk: {
+                self.cursor = entry.index;
+                scene.fallback_data = null;
+                break :blk .{ .playlist = entry };
+            },
+            .mashup => |data| .{ .mashup = try alloc.dupeZ(u8, data) },
+            .bundled => |src| .{ .bundled = .{ .name = src.name, .data = try alloc.dupeZ(u8, src.data) } },
         };
+        scene.preset = self.preset;
+    }
+
+    fn commitA(self: *Control, preset: gl.Preset, action: HistoryAction) void {
+        if (self.preset) |entry| {
+            if (action == .record and self.record_history) {
+                if (self.preset_history.push(.{ .preset = entry, .cursor = self.cursor })) |dropped| freePreset(dropped.preset);
+            } else freePreset(entry);
+        }
+        if (action == .undo) {
+            self.cursor = self.preset_history.pop().?.cursor;
+        } else if (preset == .playlist) self.cursor = preset.playlist.index;
+        self.preset = preset;
     }
 
     const Change = union(enum) {
@@ -621,7 +680,7 @@ const Control = struct {
         }
     };
 
-    fn switchTo(self: *Control, change: Change, env: *Registry, r: gl.Egl) !void {
+    fn switchTo(self: *Control, change: Change, env: *Registry, r: gl.Egl, smooth: bool, history: HistoryAction) !void {
         for (env.outputs.items, 0..) |o, i| {
             const scene = o.switchable() orelse continue;
             errdefer for (env.outputs.items[0..i]) |earlier| {
@@ -637,18 +696,14 @@ const Control = struct {
                     earlier.closed = true;
                 };
             };
-            try change.load(o, scene, r, true);
+            try change.load(o, scene, r, smooth);
         }
         for (env.outputs.items) |o| if (o.switchable()) |scene| switch (change) {
             .a => |preset| scene.commitPreset(preset),
             .b => |selection| scene.deck_b = selection,
         };
         switch (change) {
-            .a => |preset| {
-                self.freePreset();
-                self.preset = preset;
-                if (preset == .playlist) self.cursor = preset.playlist.index;
-            },
+            .a => |preset| self.commitA(preset, history),
             .b => |selection| {
                 if (self.deck_b == .bundled) alloc.free(self.deck_b.bundled.data);
                 self.deck_b = selection;
@@ -656,19 +711,44 @@ const Control = struct {
         }
     }
 
-    fn switchPlaylist(self: *Control, library: pm.Library, index: usize, env: *Registry, r: gl.Egl) !void {
+    fn switchPlaylist(self: *Control, library: pm.Library, index: usize, env: *Registry, r: gl.Egl, smooth: bool) !void {
         const data = try library.readPlaylist(alloc, index);
         errdefer alloc.free(data);
-        try self.switchTo(.{ .a = .{ .playlist = .{ .index = index, .data = data } } }, env, r);
+        try self.switchTo(.{ .a = .{ .playlist = .{ .index = index, .data = data } } }, env, r, smooth, .record);
+    }
+
+    fn applyColor(opts: *Options, env: *Registry, grade: motion.Grade) void {
+        grade.apply(&opts.fx);
+        for (env.outputs.items) |o| if (o.scene) |*scene| scene.setFx(opts.fx, opts.beat_sensitivity);
     }
 
     fn command(self: *Control, line: protocol.Line, opts: *Options, library: pm.Library, env: *Registry, r: gl.Egl, now: u64) !void {
-        const cmd = try protocol.parse(line, .{ .settings = opts.fx, .beat = opts.beat_sensitivity });
+        const cmd = try protocol.parse(line, .{ .settings = opts.fx, .beat = opts.beat_sensitivity, .speed = opts.speed, .hardcut = opts.hardcut });
         switch (cmd) {
             .fx => |fx| {
+                if (fx.hardcut != .off and (!library.playlist or !(opts.audio or opts.test_beat or opts.beat_clock != null))) return error.HardcutRequiresLivePlaylistAndBeat;
+                try pm.requireSpeed(fx.speed);
+                self.clock.set(now, fx.speed);
+                opts.speed = fx.speed;
+                if (fx.hardcut != opts.hardcut) self.onsets.latched = false;
+                opts.hardcut = fx.hardcut;
                 opts.fx = fx.settings;
                 opts.beat_sensitivity = fx.beat;
-                for (env.outputs.items) |o| if (o.scene) |*scene| scene.setFx(fx.settings, fx.beat);
+                for (env.outputs.items) |o| if (o.scene) |*scene| {
+                    scene.setFx(fx.settings, fx.beat);
+                    scene.setSpeed(fx.speed);
+                };
+            },
+            .color_roll => |seed| {
+                _ = self.color_history.push(motion.Grade.get(opts.fx));
+                applyColor(opts, env, motion.Grade.roll(seed));
+            },
+            .color_undo => applyColor(opts, env, self.color_history.pop() orelse return error.NoColorUndo),
+            .undo => {
+                const previous = self.preset_history.peek() orelse return error.NoUndo;
+                try self.switchTo(.{ .a = previous.preset }, env, r, true, .undo);
+                self.rebaseTimer(opts.*, now);
+                self.onsets.last_switch = now;
             },
             .blend => |mode| {
                 opts.fx.blend = mode;
@@ -678,19 +758,21 @@ const Control = struct {
                 if (!library.playlist) return error.NoPlaylist;
                 const len = library.paths.len;
                 const index = if (cmd == .next) (self.cursor + 1) % len else (self.cursor + len - 1) % len;
-                try self.switchPlaylist(library, index, env, r);
+                try self.switchPlaylist(library, index, env, r, true);
                 self.rebaseTimer(opts.*, now);
+                self.onsets.last_switch = now;
             },
             .mashup => |seed| {
                 const data = try library.roll(alloc, opts.mashup_dir, seed);
                 errdefer alloc.free(data);
-                try self.switchTo(.{ .a = .{ .mashup = data } }, env, r);
+                try self.switchTo(.{ .a = .{ .mashup = data } }, env, r, true, .record);
                 self.rebaseTimer(opts.*, now);
+                self.onsets.last_switch = now;
             },
             .preset => |name| {
                 const preset = try library.readBundled(alloc, name);
                 errdefer alloc.free(preset.data);
-                try self.switchTo(.{ .a = .{ .bundled = preset } }, env, r);
+                try self.switchTo(.{ .a = .{ .bundled = preset } }, env, r, true, .record);
                 if (library.playlist and library.paths_kind == .bundled) {
                     for (library.paths, 0..) |path, i| if (eq(u8, path, preset.name)) {
                         self.cursor = i;
@@ -698,12 +780,13 @@ const Control = struct {
                     };
                 }
                 self.rebaseTimer(opts.*, now);
+                self.onsets.last_switch = now;
             },
             .deck_b => |name| {
                 const was_active = self.deckBActive(library);
                 const selection: gl.DeckB = if (name) |basename| .{ .bundled = try library.readBundled(alloc, basename) } else .off;
                 errdefer if (selection == .bundled) alloc.free(selection.bundled.data);
-                try self.switchTo(.{ .b = selection }, env, r);
+                try self.switchTo(.{ .b = selection }, env, r, true, .replace);
                 if (was_active != self.deckBActive(library)) self.next_cycle_b = false;
             },
         }
@@ -761,6 +844,33 @@ const Control = struct {
     }
 };
 
+test "Deck A history owns snapshots, evicts the oldest, and restores each playlist cursor" {
+    var controller: Control = .{ .record_history = true };
+    defer controller.deinit();
+    for (0..20) |i| {
+        const data = try std.fmt.allocPrintSentinel(alloc, "preset {d}", .{i}, 0);
+        if (i % 2 == 0) {
+            controller.commitA(.{ .playlist = .{ .index = i, .data = data } }, .record);
+        } else {
+            controller.commitA(.{ .mashup = data }, .record);
+        }
+    }
+    for (0..16) |i| {
+        const previous = controller.preset_history.peek().?;
+        controller.commitA(previous.preset, .undo);
+        const n = 18 - i;
+        try std.testing.expectEqual(n & ~@as(usize, 1), controller.cursor);
+        var label: [32]u8 = undefined;
+        const data = switch (controller.preset.?) {
+            .playlist => |p| p.data.?,
+            .mashup => |p| p,
+            .bundled => unreachable,
+        };
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&label, "preset {d}", .{n}), data);
+    }
+    try std.testing.expect(controller.preset_history.peek() == null);
+}
+
 fn nonblock(fd: i32) !usize {
     const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
     _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
@@ -769,9 +879,9 @@ fn nonblock(fd: i32) !usize {
 
 pub fn run(original_opts: Options, library: pm.Library, input: *Audio, status: *Status) !void {
     var opts = original_opts;
-    const shared_control = opts.live_control or opts.autoCycle();
+    const shared_control = opts.live_control or opts.autoCycle() or opts.hardcut != .off;
     var replies: Replies = .{};
-    var control: Control = .{};
+    var control: Control = .{ .clock = .{ .speed = opts.speed }, .record_history = opts.live_control };
     defer control.deinit();
     const status_fd = if (opts.live_control) opts.status_fd else null;
     const in_flags = if (opts.live_control) try nonblock(posix.STDIN_FILENO) else 0;
@@ -836,18 +946,17 @@ pub fn run(original_opts: Options, library: pm.Library, input: *Audio, status: *
                             control.rotatePlaylist(opts, library, &env, r, now);
                         }
                     }
+                    if (shared_control) control.hardcut(opts, library, &env, r, frame.?.energy, now);
                 }
                 // A beat-triggered switch above can quarantine this output
                 // if rollback failed. Never draw its tentative preset.
                 if (o.closed) continue;
-                try o.render(r, opts, library, frame.?, now, control.preset, control.deck_b);
-                if (shared_control and control.preset == null and o.scene.?.preset.? == .playlist) {
+                try o.render(r, opts, library, frame.?, now, control.clock.time(now), control.preset, control.deck_b);
+                if (shared_control and control.preset == null) {
                     // Adopt the first drawable startup choice and its bytes,
                     // so later outputs get exactly the same source.
-                    const scene = &o.scene.?;
-                    control.preset = scene.preset;
-                    scene.fallback_data = null;
-                    control.cursor = control.preset.?.playlist.index;
+                    try control.adopt(&o.scene.?);
+                    control.onsets.last_switch = now;
                     if (library.playlist) control.resetTimer(opts, now);
                 }
                 if (opts.status_fd != null and !o.committed) {

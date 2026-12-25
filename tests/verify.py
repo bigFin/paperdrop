@@ -143,7 +143,7 @@ def shader_preset(root, name, expression):
 
 def assert_no_runtime_activity(path, *, no_egl=False):
     trace = path.read_text()
-    forbidden = ("pw-record", "wpctl", "/pipewire-", "sun_path=\"wayland", "/wayland-")
+    forbidden = ("pw-record", "pw-dump", "wpctl", "/pipewire-", "sun_path=\"wayland", "/wayland-")
     if no_egl:
         forbidden += ("no-egl.json", "egl_vendor.d", "libEGL_mesa", "/dev/dri/")
     for term in forbidden:
@@ -1446,6 +1446,250 @@ def check_mood_and_dual_cycling(root):
         print("dual rotation rollback: second output rejected smooth load; restored deleted startup B by snapshot and advanced both outputs", flush=True)
 
 
+def check_milk2_and_speed(root, swatches):
+    a, b = swatches
+    pair = root / "input.milk2"
+    pair.write_bytes(("blending_pattern=side\nblending_progress=.75\nblending_direction=-1\nrandom_2=.125\n"
+                      "[PRESET1_BEGIN]\n" + a.read_text() + "[PRESET1_END]\n"
+                      "[PRESET2_BEGIN]\n" + b.read_text() + "[PRESET2_END]\n"
+                      "[SPRITES_BEGIN]\nignored sprite\n[SPRITES_END]\n").replace("\n", "\r\n").encode())
+    export = evidence / "round8-export.milk2"
+    trace = evidence / "round8-milk2-export.trace"
+    no_egl = dict(offscreen_env(), __EGL_VENDOR_LIBRARY_FILENAMES=str(root / "no-egl.json"))
+    call(["strace", "-f", "-e", "trace=execve,execveat,connect,openat", "-o", trace,
+          binary, "--milk2", pair, "--export-milk2", export], env=no_egl)
+    assert_no_runtime_activity(trace, no_egl=True)
+    text = export.read_text()
+    assert "blending_progress=0.25\n" in text and "random_2=1.25e-1\n" in text, text[:200]
+    assert "ignored sprite" not in text
+    direct = evidence / "round8-export-direct.milk2"
+    call([binary, "--preset", a, "--deck-b", b, "--blend-mode", "screen", "--blend-weight", "0.7",
+          "--export-milk2", direct], env=no_egl)
+    assert direct.read_text().startswith("blending_pattern=screen\nblending_progress=0.7\n")
+    mashup = evidence / "round8-export-mashup.milk2"
+    call([binary, "--mashup-seed", "42", "--deck-b-bundled", presets[1].name, "--export-milk2", mashup], env=no_egl)
+    assert "[PRESET2_BEGIN]\n" + presets[1].read_text() in mashup.read_text()
+    bad = root / "bad-pair.milk2"
+    bad.write_bytes(pair.read_bytes().split(b"[PRESET2_END]")[0])
+    fifo, symlink = root / "pair-fifo", root / "pair-symlink"
+    os.mkfifo(fifo)
+    symlink.symlink_to(export)
+    for flags, problem in ((["--milk2", bad, "--export-milk2", export], b"InvalidMilk2Blocks"),
+                           *[(["--milk2", pair, "--export-milk2", target], b"NotRegularFile")
+                             for target in (fifo, symlink, root)]):
+        failure = call([binary, *flags], env=no_egl, capture_output=True, check=False, timeout=3)
+        assert failure.returncode == 1 and problem in failure.stderr, failure
+    assert export.read_text() == text
+
+    limit = 8 * 1024 * 1024
+    boundary = []
+    for i, preset in enumerate((a, b)):
+        body = preset.read_bytes() + b"\n;"
+        payload = body + bytes([ord("a") + i]) * (limit - len(body) - 1) + b"\n"
+        assert len(payload) == limit
+        path = root / f"boundary-deck-{i}.milk"
+        path.write_bytes(payload)
+        boundary.append(path)
+    full = root / "boundary.milk2"
+    reimport = root / "boundary-reimport.milk2"
+    call([binary, "--preset", boundary[0], "--deck-b", boundary[1], "--export-milk2", full], env=no_egl)
+    call([binary, "--milk2", full, "--export-milk2", reimport], env=no_egl)
+    assert hashlib.sha256(full.read_bytes()).digest() == hashlib.sha256(reimport.read_bytes()).digest()
+    before = export.stat()
+    for i, path in enumerate(boundary):
+        with path.open("r+b") as stream:
+            stream.seek(-1, os.SEEK_END)
+            stream.write(b"x")
+        failure = call([binary, "--preset", boundary[0], "--deck-b", boundary[1], "--export-milk2", export],
+                       env=no_egl, capture_output=True, check=False, timeout=15)
+        assert failure.returncode == 1 and b"Milk2TooLarge" in failure.stderr, (i, failure)
+        after = export.stat()
+        assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+        assert export.read_text() == text
+        with path.open("r+b") as stream:
+            stream.seek(-1, os.SEEK_END)
+            stream.write(b"\n")
+    print("round8 milk2 boundary: both 8 MiB decks reimported; both oversized serialized variants left the existing file untouched", flush=True)
+
+    img = evidence / "round8-pair.png"
+    still = call([binary, "--milk2", pair, "--export-still-png", img, "--width", str(width),
+                  "--height", str(height), "--frames", "1"], capture_output=True)
+    assert b"deck A: milk2 preset 1" in still.stderr and b"deck B: milk2 preset 2" in still.stderr
+    pixels = rgb(img)
+    assert color_close(pixels[:3], (204, 77, 26)) and color_close(pixels[-3:], (51, 102, 153)), (pixels[:3], pixels[-3:])
+    preview = call([binary, "--milk2", export, "--blend-mode", "mix", "--blend-weight", "0", "--preview-live",
+                    "--width", "96", "--height", "54", "--frames", "1"], capture_output=True)
+    header, data = preview.stdout.split(b"\n", 1)
+    assert header == b"paperdrop-live/1 96 54 rgba8" and len(data) == 96 * 54 * 4
+    assert color_close(data[:3], (51, 102, 153)) and data[-4:-1] == data[:3]
+
+    def offline(*flags, env=None):
+        result = call([binary, "--render-frames", "96x54", "--fps", "30", "--duration", "1",
+                       *flags], capture_output=True, env=env)
+        header, frames = result.stdout.split(b"\n", 1)
+        stride = 96 * 54 * 4
+        assert header == b"paperdrop-render/1 96 54 30 30 rgba8" and len(frames) == 30 * stride
+        return [frames[i:i+stride] for i in range(0, len(frames), stride)]
+
+    assert offline("--milk2", export)[0][:3] == pixels[:3]
+    wave_flags = ["--milk2", export, "--blend-mode", "wave-wipe", "--blend-weight", "0.5"]
+    slow = offline(*wave_flags, "--speed", "0.5")
+    fast = offline(*wave_flags, "--speed", "2")
+    for frame in (3, 5, 7):
+        assert slow[frame * 4] == fast[frame] and slow[frame] != fast[frame], frame
+    assert offline(*wave_flags, "--speed", "1") == offline(*wave_flags)
+
+    ramp = shader_preset(root, "projectm-speed-probe", "float3(saturate(time * 0.4), min(fps / 120.0, 1.0), 0.1)")
+    # At 1x, projectM must still use wall time, not the compositor's fixed
+    # step. Use a nonuniform fixture clock so those paths cannot accidentally
+    # produce the same pixels. The other speeds use the real fixed-step path.
+    clock_probe = root / "projectm-clock.so"
+    call(["cc", "-shared", "-fPIC", "-o", clock_probe, "tests/projectm_clock.c", "-ldl"])
+    clock_env = dict(os.environ, LD_PRELOAD=str(clock_probe))
+    samples = {}
+    for speed in (0.5, 1, 2):
+        frames = offline("--preset", ramp, "--speed", str(speed), env=clock_env if speed == 1 else None)
+        red = [frame[0] for frame in frames]
+        timestamps = [(i * 23 + (i % 4) * 4) / 1000 if speed == 1 else i * speed / 30 for i in range(len(frames))]
+        assert red[0] == 0, (speed, red[0])
+        for i, (actual, stamp) in enumerate(zip(red, timestamps, strict=True)):
+            assert abs(actual - round(min(stamp * 0.4, 1) * 255)) <= 1, (speed, i, actual, stamp)
+        if speed == 1:
+            assert offline("--preset", ramp, env=clock_env) == frames
+        expected = (red[20] - red[5]) / 255
+        slope = expected / ((timestamps[20] - timestamps[5]) / speed)
+        assert abs(slope - speed * 0.4) <= 0.025, (speed, red, slope)
+        assert abs(frames[20][1] - (30 / speed) / 120 * 255) <= 2, frames[20][:4]
+        args = [binary, "--preview-live", "--preset", ramp, "--speed", str(speed), "--fps", "30",
+                "--width", "96", "--height", "54", "--frames", "19"]
+        with process(args, stdout=sp.PIPE, stderr=sp.PIPE) as app:
+            assert app.stdout.readline() == b"paperdrop-live/1 96 54 rgba8\n"
+            observed = []
+            for _ in range(19):
+                rgba = app.stdout.read(96 * 54 * 4)
+                assert len(rgba) == 96 * 54 * 4
+                observed.append((time.monotonic(), rgba[0]))
+            assert app.wait(timeout=5) == 0, app.stderr.read()
+        wall_slope = (observed[18][1] - observed[3][1]) / 255 / (observed[18][0] - observed[3][0])
+        assert abs(wall_slope - speed * 0.4) <= 0.09, (speed, wall_slope)
+        samples[str(speed)] = {"red": red, "timestamps_seconds": timestamps, "red_slope_per_second": slope, "green_fps_pixel": frames[20][1],
+                               "live_preview_red_slope_per_second": wall_slope}
+    (evidence / "round8-speed.json").write_text(json.dumps(samples, indent=2) + "\n")
+    print("round8 milk2: export/reimport, explicit overrides, PNG/preview/offline, and atomic refusal passed", flush=True)
+    print(f"round8 speed: matched compositor phases and projectM measured slopes {[(s, v['red_slope_per_second']) for s, v in samples.items()]}", flush=True)
+    return pair
+
+
+def color_close(actual, expected):
+    return all(abs(a - b) <= 2 for a, b in zip(actual, expected, strict=True))
+
+
+def check_round8_live(root, pair):
+    def color_probe(label):
+        path = evidence / f"round8-{label}.png"
+        sp.run(["grim", "-o", "HEADLESS-1", path], check=True, timeout=5)
+        return sp.check_output(["magick", path, "-crop", "1x1+0+0", "-alpha", "off", "-depth", "8", "rgb:-"], timeout=5)
+
+    with client("round8-live-pair", "--milk2", pair, "--live-control", "--output", "HEADLESS-1", "--fps", "30",
+                control=True) as (app, expect):
+        expect(b"READY")
+
+        def send(text, reply):
+            app.stdin.write(text + b"\n")
+            expect(reply)
+
+        send(b"COLOR_UNDO 1", b"ERR 1 NoColorUndo")
+        send(b"UNDO 2", b"ERR 2 NoUndo")
+        send(b"FX 3 speed=.5", b"OK 3")
+        send(b"FX 4 speed=2", b"OK 4")
+        send(b"FX 5 hardcut=medium", b"ERR 5 HardcutRequiresLivePlaylistAndBeat")
+        base = color_probe("original")
+        assert color_close(base, (204, 77, 26)), base
+        send(b"COLOR_ROLL 6 1234", b"OK 6")
+
+        def rolled():
+            value = color_probe("rolled")
+            return value if value != base else None
+
+        grade = wait_for(rolled)
+        send(b"COLOR_UNDO 7", b"OK 7")
+        wait_for(lambda: color_probe("restored") == base)
+        send(b"COLOR_ROLL 8 1234", b"OK 8")
+        wait_for(lambda: color_probe("rolled-again") == grade)
+        send(b"COLOR_UNDO 9", b"OK 9")
+        wait_for(lambda: color_probe("restored-again") == base)
+        send(b"MASHUP 10 99", b"OK 10")
+        send(b"UNDO 11", b"OK 11")
+        send(b"UNDO 12", b"ERR 12 NoUndo")
+        wait_for(lambda: color_probe("undo-mashup") == base)
+    trace = (evidence / "round8-live-pair.log").read_text()
+    assert [line for line in trace.splitlines() if "info: deck " in line] == [
+        "info: deck B: milk2 preset 2", "info: deck A: milk2 preset 1", "info: deck A: mashup", "info: deck A: milk2 preset 1"
+    ], trace
+
+    launched = time.monotonic()
+    with client("round8-hardcut", "--test-beat", "--mood", "cyber", "--deck-b-bundled", "05-cyber-grid.milk",
+                "--live-control", "--output", "HEADLESS-1", "--fps", "30", "--hardcut", "punchy",
+                "--hardcut-cooldown", "0.5", "--cycle-seconds", "5", control=True) as (app, expect):
+        expect(b"READY")
+        start = time.monotonic()
+        log = evidence / "round8-hardcut.log"
+
+        def load(prefix):
+            return [line.removeprefix(prefix) for line in log.read_text().splitlines() if line.startswith(prefix)]
+
+        def cuts():
+            return load("info: hardcut deck A: ")
+
+        wait_for(cuts, timeout=4)
+        first = time.monotonic() - start
+        wait_for(lambda: len(cuts()) >= 2, timeout=4)
+        second = time.monotonic() - start
+        assert first >= 0.42 and second - first >= 0.44, (first, second)
+        app.stdin.write(b"FX 1 hardcut=off\n")
+        expect(b"OK 1")
+        before = cuts()
+        assert before[:2] == ["11-hyper-tunnel.milk", "15-retro-oscilloscope.milk"], before
+        chosen = load("info: deck A: ")
+        assert "05-cyber-grid.milk" not in chosen, chosen
+        wait_for(lambda: len(load("info: deck A: ")) > len(chosen), timeout=7)
+        # The rotation timer starts before READY (before the first shader
+        # compilation), so compare with the launch rather than the first buffer.
+        elapsed = time.monotonic() - launched
+        assert 4.6 <= elapsed <= 7.5 and cuts() == before, (elapsed, cuts(), before)
+        app.stdin.write(b"UNDO 2\nUNDO 3\n")
+        expect(b"OK 2")
+        expect(b"OK 3")
+        assert load("info: deck A: ")[-2:] == [before[-1], before[-2]], log.read_text()
+    print(f"round8 Wayland: milk2, 12 control replies, deterministic color restore, Deck A undo; hardcuts at {first:.2f}s/{second:.2f}s and timed cycle at {elapsed:.2f}s", flush=True)
+
+    playlist = root / "round8-clock-playlist"
+    playlist.mkdir()
+    for i in range(3):
+        shader_preset(playlist, f"clock-{i}", f"float3(0.2, 0.{i + 1}, 0.6)")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.bind(("127.0.0.1", 0))
+        port = sender.getsockname()[1]
+    with client("round8-hardcut-clock", "--beat-clock", str(port), "--preset-dir", playlist,
+                "--cycle-bars", "2", "--hardcut", "medium", "--hardcut-cooldown", "0.5",
+                "--output", "HEADLESS-1", "--fps", "30") as (_, expect):
+        expect(b"READY")
+        log = evidence / "round8-hardcut-clock.log"
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            start = time.monotonic()
+            while time.monotonic() - start < 6:
+                beat = (time.monotonic() - start) * 2
+                sender.sendto(f"PAPERBEAT/1 120 {beat:.6f} 2 1 {time.monotonic_ns()} round8".encode(), ("127.0.0.1", port))
+                text = log.read_text()
+                cuts = text.count("info: hardcut deck A: ")
+                loads = text.count("info: deck A: ")
+                if cuts > 0 and loads >= cuts + 2:
+                    break
+                time.sleep(0.025)
+            assert cuts > 0 and loads >= cuts + 2, text
+    print(f"round8 beat clock: {cuts} hardcuts and {loads - cuts - 1} scheduled bar rotation(s)", flush=True)
+
+
 def exercise(root, linked_dir):
     check_singleton_mood_control(root)
     check_failed_restoration_reopen(root)
@@ -1453,6 +1697,7 @@ def exercise(root, linked_dir):
     check_helpers(root, evidence, client)
     check_runtime_faults(root)
     swatches = check_blend_math(root)
+    check_round8_live(root, check_milk2_and_speed(root, swatches))
     fixture = check_post_fx(root)
     check_live_preview(root, swatches, fixture)
     check_mashup_compatibility(root)

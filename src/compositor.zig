@@ -333,6 +333,13 @@ pub const Scene = struct {
         self.opts.fx.blend = mode;
     }
 
+    pub fn setSpeed(self: *Scene, speed: f32) void {
+        if (self.opts.speed == speed) return;
+        self.opts.speed = speed;
+        self.a.setSpeed(self.opts.fps, speed, false);
+        if (self.b) |deck| deck.setSpeed(self.opts.fps, speed, false);
+    }
+
     // Loading and recording are separate so the caller can load every live
     // output before committing the new selection on any of them.
     pub fn loadPreset(self: *Scene, preset: Preset, smooth: bool) !void {
@@ -395,17 +402,23 @@ pub const Scene = struct {
     fn cycle(self: *Scene, now: u64, startup: bool) !void {
         const paths = self.library.paths;
         if (startup) {
+            if (self.library.deck_a_snapshot) |data| {
+                const preset: Preset = .{ .bundled = data };
+                try self.loadPreset(preset, false);
+                self.preset = preset;
+                return;
+            }
             if (self.library.splice) |data| {
                 try self.a.loadData("mashup", data, false);
                 self.preset = .{ .mashup = data };
                 return;
             }
-        } else if (self.opts.live_control or self.opts.autoCycle() or paths.len <= 1 or now < self.next_switch) return;
+        } else if (self.opts.live_control or self.opts.autoCycle() or (self.opts.hardcut != .off and self.library.playlist) or paths.len <= 1 or now < self.next_switch) return;
         self.next_switch = now +| @as(u64, @intFromFloat(self.opts.preset_duration * std.time.ns_per_s));
         for (0..paths.len) |_| {
             const index = self.next_preset;
             self.next_preset = (self.next_preset + 1) % paths.len;
-            const data = if (self.opts.live_control or self.opts.autoCycle()) self.library.readPlaylist(alloc, index) catch continue else null;
+            const data = if (self.opts.live_control or self.opts.autoCycle() or (self.opts.hardcut != .off and self.library.playlist)) self.library.readPlaylist(alloc, index) catch continue else null;
             const preset: Preset = .{ .playlist = .{ .index = index, .data = data } };
             self.loadPreset(preset, false) catch {
                 if (data) |snapshot| alloc.free(snapshot);
@@ -424,6 +437,10 @@ pub const Scene = struct {
     }
 
     pub fn drawTimed(self: *Scene, size: Size, audio: AudioFrame, now: u64, time: f32, initial: ?Preset) !void {
+        try self.drawVisual(size, audio, now, time * self.opts.speed, initial);
+    }
+
+    pub fn drawVisual(self: *Scene, size: Size, audio: AudioFrame, now: u64, time: f32, initial: ?Preset) !void {
         const first = self.size.w == 0;
         if (size.w != self.size.w or size.h != self.size.h) {
             try self.pipeline.a.resize(size);

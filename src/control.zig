@@ -2,6 +2,7 @@
 const std = @import("std");
 const effects = @import("effects.zig");
 const cli = @import("cli.zig");
+const motion = @import("motion.zig");
 
 pub const max_line = 4096;
 pub const read_size = 512;
@@ -45,10 +46,12 @@ pub const Reader = struct {
 pub const Fx = struct {
     settings: effects.Settings,
     beat: f32,
+    speed: f32 = 1,
+    hardcut: motion.Hardcut = .off,
 };
 
-pub const Command = union(enum) { fx: Fx, blend: effects.Blend, next, prev, mashup: u64, preset: []const u8, deck_b: ?[]const u8 };
-const Key = enum { blend, weight, kaleido, mirror, bloom, vignette, chromatic, hue, sat, bright, beat };
+pub const Command = union(enum) { fx: Fx, blend: effects.Blend, next, prev, mashup: u64, preset: []const u8, deck_b: ?[]const u8, color_roll: u64, color_undo, undo };
+const Key = enum { blend, weight, kaleido, mirror, bloom, vignette, chromatic, hue, sat, bright, beat, speed, hardcut };
 
 fn decimal(s: []const u8) bool {
     if (s.len == 0) return false;
@@ -80,14 +83,16 @@ pub fn parse(line: Line, current: Fx) !Command {
             switch (key) {
                 .blend => fx.settings.blend = std.meta.stringToEnum(effects.Blend, value) orelse return error.InvalidBlendMode,
                 .mirror => fx.settings.mirror = std.meta.stringToEnum(effects.Mirror, value) orelse return error.InvalidMirror,
+                .hardcut => fx.hardcut = try motion.parseHardcut(value),
                 .kaleido => {
                     if (!decimal(value)) return error.InvalidKaleidoscope;
                     fx.settings.sectors = try effects.parseSectors(value);
                 },
-                .weight, .bloom, .vignette, .chromatic, .sat, .bright, .hue, .beat => {
+                .weight, .bloom, .vignette, .chromatic, .sat, .bright, .hue, .beat, .speed => {
                     const n = switch (key) {
                         .hue => try effects.hue(value),
                         .beat => try effects.beat(value),
+                        .speed => try motion.parseSpeed(value),
                         .sat, .bright => try effects.bounded(f32, value, 0, 2),
                         else => try effects.bounded(f32, value, 0, 1),
                     };
@@ -101,6 +106,7 @@ pub fn parse(line: Line, current: Fx) !Command {
                         .bright => fx.settings.brightness = n,
                         .hue => fx.settings.hue = n,
                         .beat => fx.beat = n,
+                        .speed => fx.speed = n,
                         else => unreachable,
                     }
                 },
@@ -113,11 +119,13 @@ pub fn parse(line: Line, current: Fx) !Command {
         if (words.next() != null) return error.ExtraArguments;
         return .{ .blend = std.meta.stringToEnum(effects.Blend, name) orelse return error.InvalidBlendMode };
     }
-    if (std.mem.eql(u8, verb, "MASHUP")) {
+    const color_roll = std.mem.eql(u8, verb, "COLOR_ROLL");
+    if (color_roll or std.mem.eql(u8, verb, "MASHUP")) {
         const seed = words.next() orelse return error.InvalidSeed;
         if (!decimal(seed)) return error.InvalidSeed;
         if (words.next() != null) return error.ExtraArguments;
-        return .{ .mashup = std.fmt.parseUnsigned(u64, seed, 10) catch return error.InvalidSeed };
+        const n = std.fmt.parseUnsigned(u64, seed, 10) catch return error.InvalidSeed;
+        return if (color_roll) .{ .color_roll = n } else .{ .mashup = n };
     }
     const deck_b = std.mem.eql(u8, verb, "DECK_B");
     if (deck_b or std.mem.eql(u8, verb, "PRESET")) {
@@ -127,12 +135,25 @@ pub fn parse(line: Line, current: Fx) !Command {
         if (!cli.validBundledBasename(name)) return error.InvalidBundledBasename;
         return if (deck_b) .{ .deck_b = name } else .{ .preset = name };
     }
-    const cmd: Command = if (std.mem.eql(u8, verb, "NEXT")) .next else if (std.mem.eql(u8, verb, "PREV")) .prev else return error.UnknownCommand;
+    const cmd: Command = if (std.mem.eql(u8, verb, "NEXT")) .next else if (std.mem.eql(u8, verb, "PREV")) .prev else if (std.mem.eql(u8, verb, "COLOR_UNDO")) .color_undo else if (std.mem.eql(u8, verb, "UNDO")) .undo else return error.UnknownCommand;
     if (words.next() != null) return error.ExtraArguments;
     return cmd;
 }
 
 const initial: Fx = .{ .settings = .{}, .beat = 1 };
+
+test "control parses speed, hardcut, and color/preset undo with exact arity" {
+    const fx = (try parse(.{ .text = "FX 1 speed=0.25 hardcut=punchy" }, initial)).fx;
+    try std.testing.expect(fx.speed == 0.25 and fx.hardcut == .punchy);
+    try std.testing.expect((try parse(.{ .text = "FX 2 hardcut=off" }, fx)).fx.speed == 0.25);
+    try std.testing.expect((try parse(.{ .text = "COLOR_UNDO 3" }, fx)) == .color_undo);
+    try std.testing.expect((try parse(.{ .text = "UNDO 4" }, fx)) == .undo);
+    try std.testing.expectEqual(std.math.maxInt(u64), (try parse(.{ .text = "COLOR_ROLL 5 18446744073709551615" }, fx)).color_roll);
+    try std.testing.expectError(error.ExtraArguments, parse(.{ .text = "UNDO 6 42" }, fx));
+    try std.testing.expectError(error.InvalidSeed, parse(.{ .text = "COLOR_ROLL 7 -1" }, fx));
+    try std.testing.expectError(error.InvalidHardcut, parse(.{ .text = "FX 8 speed=2 hardcut=invalid" }, fx));
+    try std.testing.expectError(error.OutOfRange, parse(.{ .text = "FX 9 speed=3.01" }, fx));
+}
 
 test "control parses bundled Deck A and B selections and rejects unsafe names" {
     try std.testing.expectEqualStrings("23-golden-spiral.milk", (try parse(.{ .text = "PRESET 10 23-golden-spiral.milk" }, initial)).preset);

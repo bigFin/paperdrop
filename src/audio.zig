@@ -3,6 +3,8 @@ const std = @import("std");
 const posix = std.posix;
 const helper = @import("helper.zig");
 const beat_clock = @import("beat_clock.zig");
+const app_capture = @import("audio_app.zig");
+pub const validAppName = app_capture.validName;
 pub const Source = enum { desktop, mic };
 const rate = 48000;
 const max_frames = rate;
@@ -48,6 +50,7 @@ const Envelope = struct {
 
 pub const Input = struct {
     child: ?helper.Child = null,
+    app: ?*app_capture.Capture = null,
     clear_pending: bool = false,
     beat: bool = false,
     clock: ?beat_clock.Receiver = null,
@@ -73,6 +76,10 @@ pub const Input = struct {
         std.log.info("PAPERBEAT/1 beat clock listening on 127.0.0.1:{d}", .{port});
     }
 
+    pub fn startApp(self: *Input, name: []const u8) !void {
+        self.app = try app_capture.Capture.start(name);
+    }
+
     fn stopCapture(self: *Input) void {
         if (self.child) |*child| child.deinit();
         self.child = null;
@@ -81,6 +88,7 @@ pub const Input = struct {
 
     pub fn deinit(self: *Input) void {
         self.stopCapture();
+        if (self.app) |app| app.stop();
         if (self.clock) |clock| clock.deinit();
         self.clock = null;
     }
@@ -163,6 +171,15 @@ pub const Input = struct {
 
     fn readWithClock(self: *Input, fps: u32, clock_sample: beat_clock.Sample, clock_active: bool) []const f32 {
         if (self.beat) return self.read(fps);
+        if (self.app) |app| {
+            var streaming = false;
+            const live_pcm = app.read(&self.pcm, &streaming);
+            if (live_pcm.len != 0) return live_pcm;
+            if (!streaming) self.envelope = .{};
+            const count = self.nextFrameCount(fps);
+            @memset(self.pcm[0 .. 2 * count], 0);
+            return self.pcm[0 .. 2 * count];
+        }
         if (self.child != null) {
             const live = self.read(fps);
             if (self.child != null) {
@@ -201,12 +218,12 @@ pub const Input = struct {
         self.last_clock = clock_sample;
         const clock_active = clock_sample.playing and clock_sample.weight > 0;
         const pcm = self.readWithClock(fps, clock_sample, clock_active);
-        if (!self.beat and self.child == null and !clock_active) self.envelope = .{};
+        if (!self.beat and self.child == null and self.app == null and !clock_active) self.envelope = .{};
         const live_energy = self.envelope.update(pcm, now, fps);
         if (clock_active) {
             return .{
                 .pcm = pcm,
-                .energy = @max(live_energy, clock_sample.energy * clock_sample.weight),
+                .energy = if (self.app != null) live_energy else @max(live_energy, clock_sample.energy * clock_sample.weight),
                 .beat_clock_weight = clock_sample.weight,
                 .beat_clock_mix = clock_sample.crossfade,
             };
@@ -216,6 +233,8 @@ pub const Input = struct {
 };
 
 const Target = struct { name: []const u8, serial: []const u8 };
+const pin_policy = "node.dont-fallback = true node.dont-move = true node.dont-reconnect = true";
+const pin_properties = "{ " ++ pin_policy ++ " }";
 
 fn inspectTarget(output: []const u8, source: Source) !Target {
     var lines = std.mem.tokenizeAny(u8, output, "\n\r");
@@ -250,9 +269,9 @@ fn startCapture(source: Source, signal: posix.fd_t) !helper.Child {
     defer std.heap.c_allocator.free(serial);
     // WirePlumber must not move this stream or fall back if the sink goes away.
     const properties = if (source == .desktop)
-        "{ stream.capture.sink = true node.dont-fallback = true node.dont-move = true node.dont-reconnect = true }"
+        "{ stream.capture.sink = true " ++ pin_policy ++ " }"
     else
-        "{ node.dont-fallback = true node.dont-move = true node.dont-reconnect = true }";
+        pin_properties;
     const args = [_][:0]const u8{ "pw-record", "--target", serial, "-P", properties, "--raw", "--rate", "48000", "--channels", "2", "--format", "s16", "-" };
     const child = try helper.Child.spawn(&args, false);
     std.log.info("PipeWire {s} capture: {s}", .{ @tagName(source), target.name });
@@ -300,6 +319,24 @@ test "test beat is bounded, stereo and paced exactly at 48000 Hz" {
     }
     try std.testing.expect(frames == rate and different);
     try std.testing.expectEqual(beatFrame(1000), beatFrame(1000));
+}
+
+test "synthetic PCM consistently drives hardcuts at all three sensitivities without bypassing cooldown" {
+    const motion = @import("motion.zig");
+    for ([_]motion.Hardcut{ .soft, .medium, .punchy }, [_]u64{ 4, 2, 1 }) |mode, delay| {
+        var input: Input = .{ .beat = true };
+        var detector: motion.Onsets = .{};
+        var count: usize = 0;
+        for (0..30 * 12) |i| {
+            const now = i * std.time.ns_per_s / 30;
+            if (detector.update(mode, null, input.frame(30, now).energy, now)) {
+                try std.testing.expect(now - (detector.last_switch orelse 0) >= delay * std.time.ns_per_s);
+                detector.last_switch = now;
+                count += 1;
+            }
+        }
+        try std.testing.expect(count >= 2);
+    }
 }
 
 test "desktop pins a sink serial and never resolves an input source as a fallback" {

@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Add a per-instance animation clock to pinned libprojectM 4.1.8.
+diff --git a/src/api/include/projectM-4/parameters.h b/src/api/include/projectM-4/parameters.h
+index 2d9c70c..b1f1d63 100644
+--- a/src/api/include/projectM-4/parameters.h
++++ b/src/api/include/projectM-4/parameters.h
+@@ -189,2 +189,5 @@ PROJECTM_EXPORT void projectm_set_fps(projectm_handle instance, int32_t fps);
+
++/** PaperDrop timing extension. A positive fixed step selects frame-based timing. */
++PROJECTM_EXPORT void projectm_set_time_scale(projectm_handle instance, double scale, double fixed_step);
++
+ /**
+diff --git a/src/libprojectM/ProjectM.cpp b/src/libprojectM/ProjectM.cpp
+index 88fa014..273de31 100644
+--- a/src/libprojectM/ProjectM.cpp
++++ b/src/libprojectM/ProjectM.cpp
+@@ -365,2 +365,7 @@ void ProjectM::SetTargetFramesPerSecond(int32_t fps)
+
++void ProjectM::SetTimeScale(double scale, double fixedStep)
++{
++    m_timeKeeper->SetTimeScale(scale, fixedStep);
++}
++
+ auto ProjectM::AspectCorrection() const -> bool
+diff --git a/src/libprojectM/ProjectM.hpp b/src/libprojectM/ProjectM.hpp
+index b84e293..6ce8fb1 100644
+--- a/src/libprojectM/ProjectM.hpp
++++ b/src/libprojectM/ProjectM.hpp
+@@ -145,2 +145,4 @@ public:
+
++    void SetTimeScale(double scale, double fixedStep);
++
+     auto AspectCorrection() const -> bool;
+diff --git a/src/libprojectM/ProjectMCWrapper.cpp b/src/libprojectM/ProjectMCWrapper.cpp
+index d58f123..8f2221b 100644
+--- a/src/libprojectM/ProjectMCWrapper.cpp
++++ b/src/libprojectM/ProjectMCWrapper.cpp
+@@ -272,2 +272,7 @@ void projectm_set_fps(projectm_handle instance, int32_t fps)
+
++void projectm_set_time_scale(projectm_handle instance, double scale, double fixed_step)
++{
++    handle_to_instance(instance)->SetTimeScale(scale, fixed_step);
++}
++
+ void projectm_set_aspect_correction(projectm_handle instance, bool enabled)
+@@ -376,2 +381,2 @@ auto projectm_write_debug_image_on_next_frame(projectm_handle, const char*) -> v
+     // UNIMPLEMENTED
+-}
+\ No newline at end of file
++}
+diff --git a/src/libprojectM/TimeKeeper.cpp b/src/libprojectM/TimeKeeper.cpp
+index 612b0ab..e92bcc9 100644
+--- a/src/libprojectM/TimeKeeper.cpp
++++ b/src/libprojectM/TimeKeeper.cpp
+@@ -21,4 +21,16 @@ void TimeKeeper::UpdateTimers()
+     double currentFrameTime = std::chrono::duration<double>(currentTime - m_startTime).count();
+-    m_secondsSinceLastFrame = currentFrameTime - m_currentTime;
+-    m_currentTime = currentFrameTime;
++    m_secondsSinceLastFrame = currentFrameTime - m_wallTime;
++    m_wallTime = currentFrameTime;
++    if (m_fixedStep > 0.0)
++    {
++        m_currentTime = static_cast<double>(m_fixedFrame++) * m_fixedStep * m_timeScale;
++    }
++    else if (m_scaledTime)
++    {
++        m_currentTime += std::max(0.0, m_secondsSinceLastFrame) * m_timeScale;
++    }
++    else
++    {
++        m_currentTime = currentFrameTime;
++    }
+     m_presetFrameA++;
+@@ -27,2 +39,16 @@ void TimeKeeper::UpdateTimers()
+
++void TimeKeeper::SetTimeScale(double scale, double fixedStep)
++{
++    if (fixedStep > 0.0 && m_fixedStep <= 0.0)
++    {
++        // Set the epoch before the first preset is loaded or rendered.
++        m_currentTime = 0.0;
++        m_fixedFrame = 0;
++    }
++    // Once scaled, keep accumulating rather than jumping to wall time at 1x.
++    m_scaledTime = m_scaledTime || scale != 1.0 || fixedStep > 0.0;
++    m_timeScale = scale;
++    m_fixedStep = fixedStep;
++}
++
+ void TimeKeeper::StartPreset()
+diff --git a/src/libprojectM/TimeKeeper.hpp b/src/libprojectM/TimeKeeper.hpp
+index 23d17df..fb16a7a 100644
+--- a/src/libprojectM/TimeKeeper.hpp
++++ b/src/libprojectM/TimeKeeper.hpp
+@@ -88,2 +88,4 @@ public:
+
++    void SetTimeScale(double scale, double fixedStep);
++
+ private:
+@@ -106,2 +108,7 @@ private:
+     double m_currentTime{};
++    double m_wallTime{};
++    double m_timeScale{1.0};
++    double m_fixedStep{};
++    unsigned long long m_fixedFrame{};
++    bool m_scaledTime{};
+     double m_presetTimeA{};

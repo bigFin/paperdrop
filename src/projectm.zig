@@ -3,6 +3,8 @@ const std = @import("std");
 const cli = @import("cli.zig");
 const audio = @import("audio.zig");
 const dna = @import("mashup.zig");
+const milk2 = @import("milk2.zig");
+const motion = @import("motion.zig");
 const c = @cImport(@cInclude("projectM-4/projectM.h"));
 const alloc = std.heap.c_allocator;
 const posix = std.posix;
@@ -109,6 +111,7 @@ pub const Library = struct {
     paths: []const [:0]const u8 = &.{},
     paths_kind: PathKind = .external,
     splice: ?[:0]const u8 = null,
+    deck_a_snapshot: ?PresetSource = null,
     deck_b: ?[:0]const u8 = null,
     deck_b_kind: PathKind = .external,
     deck_b_snapshot: ?PresetSource = null,
@@ -117,9 +120,13 @@ pub const Library = struct {
 
     // The caller owns the catalog handle and arena. Scenes borrow both.
     pub fn load(a: std.mem.Allocator, opts: cli.Options) !Library {
+        return loadPair(a, opts, null);
+    }
+
+    pub fn loadPair(a: std.mem.Allocator, opts: cli.Options, pair: ?milk2.Pair) !Library {
         var lib: Library = .{};
         errdefer lib.deinit();
-        const needs_bundled_a = opts.preset == null and opts.preset_dir == null and opts.mashup == null and opts.mashup_dir == null;
+        const needs_bundled_a = pair == null and opts.preset == null and opts.preset_dir == null and opts.mashup == null and opts.mashup_dir == null;
         if (needs_bundled_a or opts.deck_b_bundled != null or opts.cycle_deck_b or (opts.live_control and opts.mashup_dir == null)) {
             lib.catalog = try bundled(a);
         } else if (opts.live_control) {
@@ -131,6 +138,12 @@ pub const Library = struct {
             };
         }
         const bundled_names = if (lib.catalog) |catalog| catalog.names else &.{};
+        if (pair) |presets| {
+            lib.deck_a_snapshot = .{ .name = "milk2 preset 1", .data = try a.dupeZ(u8, presets.presets[0]) };
+            lib.deck_b = "milk2 preset 2";
+            lib.deck_b_snapshot = .{ .name = lib.deck_b.?, .data = try a.dupeZ(u8, presets.presets[1]) };
+            return lib;
+        }
         if (needs_bundled_a) lib.paths_kind = .bundled;
         if (opts.deck_b) |path| lib.deck_b = try checkedPath(a, path);
         if (opts.deck_b_bundled) |name| {
@@ -182,6 +195,14 @@ pub const Library = struct {
 
     pub fn readPlaylist(self: Library, a: std.mem.Allocator, index: usize) ![:0]const u8 {
         return readPresetData(a, self.paths[index], self.bundledDir(self.paths_kind));
+    }
+
+    pub fn exportPair(self: Library, a: std.mem.Allocator) ![2][]const u8 {
+        const b = self.deck_b orelse return error.Milk2RequiresBothDecks;
+        return .{
+            if (self.deck_a_snapshot) |src| src.data else self.splice orelse try self.readPlaylist(a, 0),
+            if (self.deck_b_snapshot) |src| src.data else try readPresetData(a, b, self.bundledDir(self.deck_b_kind)),
+        };
     }
 
     pub fn deinit(self: Library) void {
@@ -343,6 +364,16 @@ fn findBundled(a: std.mem.Allocator) !Catalog {
     };
 }
 
+const TimeScale = *const fn (c.projectm_handle, f64, f64) callconv(.c) void;
+
+fn timingExtension() ?TimeScale {
+    return @ptrCast(std.c.dlsym(null, "projectm_set_time_scale"));
+}
+
+pub fn requireSpeed(speed: f32) !void {
+    if (speed != 1 and timingExtension() == null) return error.ProjectMTimeScaleUnavailable;
+}
+
 pub const Deck = struct {
     handle: c.projectm_handle,
     label: []const u8,
@@ -357,7 +388,7 @@ pub const Deck = struct {
         c.projectm_set_preset_switch_failed_event_callback(deck.handle, failed, deck);
         // App-owned cycling gives each output the same order; libprojectM must not request a switch.
         c.projectm_set_preset_locked(deck.handle, true);
-        c.projectm_set_fps(deck.handle, @intCast(opts.fps));
+        deck.setSpeed(opts.fps, opts.speed, opts.render_frames or opts.still != null);
         deck.setBeat(opts.beat_sensitivity);
         return deck;
     }
@@ -373,6 +404,14 @@ pub const Deck = struct {
 
     pub fn setBeat(self: *Deck, beat: f32) void {
         c.projectm_set_beat_sensitivity(self.handle, beat);
+    }
+
+    pub fn setSpeed(self: *Deck, fps: u32, speed: f32, fixed: bool) void {
+        c.projectm_set_fps(self.handle, motion.effectiveFps(fps, speed));
+        if (timingExtension()) |setTimeScale| {
+            const step = if (fixed and speed != 1) 1 / @as(f64, @floatFromInt(fps)) else 0;
+            setTimeScale(self.handle, speed, step);
+        }
     }
 
     pub fn loadPath(self: *Deck, path: [:0]const u8, bundled_dir: ?std.fs.Dir, smooth: bool) !void {

@@ -5,6 +5,7 @@ const pm = @import("projectm.zig");
 const gl = @import("compositor.zig");
 const live = @import("live.zig");
 const dna = @import("mashup.zig");
+const milk2 = @import("milk2.zig");
 const Wav = @import("wav.zig").Wav;
 const Audio = @import("audio.zig").Input;
 const posix = std.posix;
@@ -41,6 +42,13 @@ pub fn main() !u8 {
     if (opts.export_mashup) |path| {
         exportMashup(opts, path) catch |err| {
             std.log.err("mashup export '{s}': {s}", .{ path, @errorName(err) });
+            return 1;
+        };
+        return 0;
+    }
+    if (opts.export_milk2) |path| {
+        exportMilk2(opts, path) catch |err| {
+            std.log.err("milk2 export '{s}': {s}", .{ path, @errorName(err) });
             return 1;
         };
         return 0;
@@ -82,6 +90,31 @@ fn exportMashup(opts: cli.Options, path: []const u8) !void {
     const library = try pm.Library.load(arena.allocator(), source);
     defer library.deinit();
     try dna.writeAtomic(path, library.splice.?);
+}
+
+fn loadMilk2(a: std.mem.Allocator, opts: *cli.Options) !?milk2.Pair {
+    const path = opts.milk2 orelse return null;
+    const pair = try milk2.parse(try milk2.read(a, path));
+    if (!opts.blend_override) opts.fx.blend = pair.blend;
+    if (!opts.weight_override) opts.fx.weight = pair.weight;
+    return pair;
+}
+
+fn exportMilk2(original: cli.Options, path: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var opts = original;
+    const input = try loadMilk2(a, &opts);
+    const library = try pm.Library.loadPair(a, opts, input);
+    defer library.deinit();
+    const data = try milk2.encode(a, .{
+        .presets = try library.exportPair(a),
+        .blend = opts.fx.blend,
+        .weight = opts.fx.weight,
+        .random = if (input) |pair| pair.random else @splat(0),
+    });
+    try dna.writeAtomic(path, data);
 }
 
 fn listBundledPresets() !void {
@@ -155,10 +188,13 @@ fn notifyError(fd: i32, err: anyerror) void {
     _ = posix.write(fd, line) catch {};
 }
 
-fn run(opts: cli.Options, status: *live.Status) !void {
+fn run(original: cli.Options, status: *live.Status) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const library = try pm.Library.load(arena.allocator(), opts);
+    var opts = original;
+    try pm.requireSpeed(opts.speed);
+    const pair = try loadMilk2(arena.allocator(), &opts);
+    const library = try pm.Library.loadPair(arena.allocator(), opts, pair);
     defer library.deinit();
     var input: Audio = .{ .beat = opts.test_beat };
     defer input.deinit();
@@ -169,7 +205,7 @@ fn run(opts: cli.Options, status: *live.Status) !void {
         // A launcher can inherit SIG_IGN or SA_NOCLDWAIT across process
         // setup. Paperdrop owns and waits for both capture helpers itself.
         posix.sigaction(posix.SIG.CHLD, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
-        input.start(opts.audio_source, status.signal) catch |err| switch (err) {
+        if (opts.audio_app) |name| try input.startApp(name) else input.start(opts.audio_source, status.signal) catch |err| switch (err) {
             error.Shutdown => return,
             else => return err,
         };
@@ -413,4 +449,6 @@ test {
     _ = @import("live.zig");
     _ = @import("control.zig");
     _ = @import("wav.zig");
+    _ = @import("milk2.zig");
+    _ = @import("motion.zig");
 }
