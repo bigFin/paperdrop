@@ -1,0 +1,78 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: bioluminescent deep-sea medusa bell with drifting abyssal tendrils.
+
+[preset00]
+preset_name=44-hadal-jelly
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.966
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.76
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.58
+fWarpScale=1.22
+fZoomExponent=1.0
+zoom=1.008
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.042
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.18
+wavecode_0_g=0.92
+wavecode_0_b=0.96
+shapecode_0_enabled=1
+shapecode_0_sides=24
+shapecode_0_additive=1
+shapecode_0_rad=0.088
+shapecode_0_r=0.68
+shapecode_0_g=0.32
+shapecode_0_b=1.0
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.17 + 0.21*min(mid_att,2);
+wave_0_per_point1=t = sample*6.283185; x = 0.5 + (0.18+0.04*value1)*cos(t); y = 0.44 + (0.12+0.04*value2)*sin(t);
+shape_0_per_frame1=x = 0.5 + 0.04*sin(time*0.4); y = 0.42 + 0.03*cos(time*0.6); rad = 0.068 + 0.034*min(bass_att,2); a = 0.19;
+per_frame_1=zoom = 1.008 + 0.011*min(bass_att,2);
+per_frame_2=rot = 0.003*sin(time*0.32);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  float drift = 0.004*sin(p.y*10.0 - time*0.9);
+warp_5=`  ret = GetMain(uv + float2(drift, -0.003) - p*(0.008 + 0.006*saturate(bass_att)));
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.65;
+comp_5=`  float breath = 0.025*sin(t*1.8) + 0.02*saturate(bass_att*0.55);
+comp_6=`  float2 bellP = p - float2(0.03*sin(t*0.5), 0.12 + 0.02*cos(t*0.9));
+comp_7=`  float rx = bellP.x/(0.22 + breath);
+comp_8=`  float ry = bellP.y/(0.17 - breath*0.6);
+comp_9=`  float br = length(float2(rx, ry));
+comp_10=`  float dome = (1.0 - smoothstep(0.76, 1.04, br))*smoothstep(-0.22, 0.12, bellP.y);
+comp_11=`  float rim = exp(-28.0*abs(br - 0.92))*smoothstep(-0.14, 0.08, bellP.y);
+comp_12=`  float ribs = pow(max(0.5 + 0.5*cos(bellP.x*42.0), 0.0), 3.0)*dome;
+comp_13=`  float tailMask = (1.0 - smoothstep(-0.42, 0.08, bellP.y))*exp(-4.2*abs(bellP.x));
+comp_14=`  float tendril = pow(max(0.5 + 0.5*sin(bellP.x*52.0 + sin(bellP.y*12.0 - t*2.4)*2.2), 0.0), 5.0)*tailMask;
+comp_15=`  float mote = pow(max(sin(p.x*27.0 + t)*cos(p.y*23.0 - t*0.7), 0.0), 12.0);
+comp_16=`  float3 trench = lerp(float3(0.008,0.016,0.044), float3(0.018,0.048,0.088), saturate(0.65 + p.y));
+comp_17=`  float3 col = trench + float3(0.08,0.72,0.88)*(dome*0.52 + rim*0.95);
+comp_18=`  col += float3(0.58,0.28,0.98)*(ribs*0.55 + tendril*0.92);
+comp_19=`  col += float3(0.45,0.98,0.84)*mote*0.7;
+comp_20=`  ret = col + GetMain(uv)*0.18;
+comp_21=`}

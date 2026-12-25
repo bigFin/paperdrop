@@ -1,0 +1,78 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: Everforest moss canopy with dappled golden sunbeams and pollen motes.
+
+[preset00]
+preset_name=46-moss-canopy
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.964
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.76
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.52
+fWarpScale=1.18
+fZoomExponent=1.0
+zoom=1.007
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.034
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.65
+wavecode_0_g=0.75
+wavecode_0_b=0.50
+shapecode_0_enabled=1
+shapecode_0_sides=16
+shapecode_0_additive=1
+shapecode_0_rad=0.075
+shapecode_0_r=0.86
+shapecode_0_g=0.74
+shapecode_0_b=0.48
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.14 + 0.20*min(mid_att,2);
+wave_0_per_point1=t = sample*6.283185; x = 0.5 + (0.22+0.04*value1)*cos(t+time*0.2); y = 0.5 + (0.16+0.04*value2)*sin(t+time*0.2);
+shape_0_per_frame1=x = 0.5 + 0.08*sin(time*0.25); y = 0.56; rad = 0.055 + 0.025*min(bass_att,2); a = 0.16;
+per_frame_1=zoom = 1.007 + 0.009*min(bass_att,2);
+per_frame_2=rot = 0.002*sin(time*0.24);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  float breeze = 0.003*sin(p.y*7.0 + time*0.6);
+warp_5=`  ret = GetMain(uv + float2(breeze, -0.002) - p*(0.007 + 0.004*saturate(bass_att)));
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.36;
+comp_5=`  float breath = saturate(bass_att*0.42 + mid_att*0.28);
+comp_6=`  float beamAngle = p.x*0.85 - p.y*0.45;
+comp_7=`  float shafts = pow(max(0.5 + 0.5*sin(beamAngle*11.0 + sin(p.y*3.2 - t)*0.55 + t*0.3), 0.0), 3.0);
+comp_8=`  shafts *= smoothstep(-0.55, 0.55, p.y);
+comp_9=`  float foliage1 = smoothstep(0.08, 0.72, sin(p.x*14.0 + cos(p.y*8.0 + t*0.4)*0.8)*cos(p.y*9.0 - t*0.2));
+comp_10=`  float foliage2 = smoothstep(0.15, 0.85, cos(p.x*22.0 - p.y*12.0 + t*0.3)*sin(p.x*7.0 + p.y*16.0));
+comp_11=`  float dapple = 0.45 + 0.55*(1.0 - foliage1*0.45 - foliage2*0.25);
+comp_12=`  float pollen = pow(max(sin(p.x*31.0 + t*1.1)*cos(p.y*27.0 - t*0.8), 0.0), 14.0);
+comp_13=`  float3 darkBg = float3(0.137,0.165,0.180);
+comp_14=`  float3 moss = float3(0.32,0.48,0.34);
+comp_15=`  float3 sage = float3(0.65,0.75,0.50);
+comp_16=`  float3 sun = float3(0.86,0.74,0.48);
+comp_17=`  float3 col = lerp(darkBg, moss, dapple*0.65);
+comp_18=`  col += sage*foliage1*0.28 + sun*shafts*(0.52 + 0.34*breath);
+comp_19=`  col += float3(0.92,0.84,0.58)*pollen*0.85;
+comp_20=`  ret = col + GetMain(uv)*0.16;
+comp_21=`}

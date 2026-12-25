@@ -1,0 +1,77 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: iridescent domain-warped liquid plasma with soap-film harmonics.
+
+[preset00]
+preset_name=42-liquid-plasma
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.964
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.72
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.92
+fWarpScale=1.42
+fZoomExponent=1.0
+zoom=1.012
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.068
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.96
+wavecode_0_g=0.38
+wavecode_0_b=0.92
+shapecode_0_enabled=1
+shapecode_0_sides=32
+shapecode_0_additive=1
+shapecode_0_rad=0.095
+shapecode_0_r=0.22
+shapecode_0_g=0.94
+shapecode_0_b=1.0
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.18 + 0.24*min(mid_att,2);
+wave_0_per_point1=t = sample*6.283185; r = 0.18 + 0.08*sin(3*t+time*0.8); x = 0.5 + (r+0.05*value1)*cos(t-time*0.3); y = 0.5 + (r+0.05*value2)*sin(t-time*0.3);
+shape_0_per_frame1=x = 0.5 + 0.05*sin(time*0.6); y = 0.5 + 0.05*cos(time*0.5); rad = 0.065 + 0.04*min(bass_att,2); a = 0.20;
+per_frame_1=zoom = 1.012 + 0.016*min(bass_att,2);
+per_frame_2=rot = 0.006*cos(time*0.42);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  float2 w = float2(sin(p.y*9.0 + time*0.9), cos(p.x*9.0 - time*0.8))*0.006;
+warp_5=`  ret = GetMain(uv + w - p*(0.010 + 0.008*saturate(bass_att)));
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.85;
+comp_5=`  float swell = saturate(bass_att*0.55 + treb_att*0.28);
+comp_6=`  float2 q = p*3.6;
+comp_7=`  q += float2(sin(q.y*1.3 + t), cos(q.x*1.2 - t*0.9))*0.85;
+comp_8=`  q += float2(cos(q.y*2.1 - t*1.1), sin(q.x*2.0 + t*0.8))*0.42;
+comp_9=`  float v1 = sin(q.x*1.8 + t);
+comp_10=`  float v2 = sin(q.y*1.7 - t*0.7);
+comp_11=`  float v3 = sin(length(q)*1.6 - t*1.2);
+comp_12=`  float plasma = (v1 + v2 + v3)/3.0;
+comp_13=`  float phase = plasma*3.14159 + t*0.6 + swell*1.1;
+comp_14=`  float3 film = 0.5 + 0.5*cos(phase + float3(0.0, 2.094, 4.188));
+comp_15=`  float ridge = pow(max(0.5 + 0.5*sin(plasma*9.0 - t*1.4), 0.0), 4.0);
+comp_16=`  float glow = exp(-2.2*length(p));
+comp_17=`  float3 col = float3(0.03,0.012,0.055) + film*(0.42 + 0.48*ridge)*(0.75 + 0.45*swell);
+comp_18=`  col += float3(1.0,0.92,0.72)*pow(max(ridge, 0.0), 2.0)*glow*0.65;
+comp_19=`  ret = col + GetMain(uv)*0.18;
+comp_20=`}
