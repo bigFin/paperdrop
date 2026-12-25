@@ -1,0 +1,76 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: six-fold acid lime and ultraviolet mandala interference.
+
+[preset00]
+preset_name=27-acid-kaleidoscope
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.956
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.66
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.95
+fWarpScale=1.42
+fZoomExponent=1.0
+zoom=1.015
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.070
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.72
+wavecode_0_g=1.0
+wavecode_0_b=0.22
+shapecode_0_enabled=1
+shapecode_0_sides=12
+shapecode_0_additive=1
+shapecode_0_rad=0.085
+shapecode_0_r=0.68
+shapecode_0_g=0.22
+shapecode_0_b=0.98
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.17 + 0.23*min(bass_att,2);
+wave_0_per_point1=t = sample*6.283185; r = 0.24 + 0.06*sin(6*t+time); x = 0.5 + (r+0.04*value1)*cos(t); y = 0.5 + (r+0.04*value2)*sin(t);
+shape_0_per_frame1=x = 0.5; y = 0.5; rad = 0.068 + 0.038*min(mid_att,2); a = 0.21;
+per_frame_1=zoom = 1.015 + 0.019*min(bass_att,2);
+per_frame_2=rot = 0.010*sin(time*0.62);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  float a = atan2(p.y, p.x + 0.00001);
+warp_5=`  ret = GetMain(uv - p*0.016 + float2(cos(6.0*a+time), sin(6.0*a-time))*(0.004 + 0.004*saturate(bass_att)));
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.86;
+comp_5=`  float hit = saturate(bass_att*0.54 + mid_att*0.30);
+comp_6=`  float r = length(p);
+comp_7=`  float a = atan2(p.y, p.x + 0.00001) + 0.35*sin(r*5.0 - t);
+comp_8=`  float fold = abs(frac(a*0.9549296 + 0.5) - 0.5)*1.0471975;
+comp_9=`  float2 kp = float2(cos(fold), sin(fold))*r;
+comp_10=`  float w1 = sin(22.0*kp.x - t*2.4 + 3.0*cos(16.0*kp.y + t));
+comp_11=`  float w2 = cos(24.0*kp.y + t*1.9 - 2.6*sin(18.0*kp.x - t));
+comp_12=`  float petals = pow(0.5 + 0.5*(w1*w2), 2.5);
+comp_13=`  float veins = pow(0.5 + 0.5*cos(18.0*fold + 28.0*r - t*3.2), 10.0);
+comp_14=`  float3 acid = lerp(float3(0.46,0.08,0.82), float3(0.68,0.98,0.14), smoothstep(0.18, 0.84, petals));
+comp_15=`  acid = lerp(acid, float3(0.06,0.94,0.88), veins*(0.55 + 0.35*hit));
+comp_16=`  float3 col = float3(0.036,0.014,0.072) + acid*(0.45 + 0.55*exp(-1.1*r))*(0.72 + 0.38*hit);
+comp_17=`  col += float3(0.95,1.0,0.45)*exp(-14.0*r)*0.82;
+comp_18=`  ret = col + GetMain(uv)*0.16;
+comp_19=`}

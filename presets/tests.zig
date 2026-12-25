@@ -44,6 +44,14 @@ const preset_names = [_][]const u8{
     "22-liquid-mercury",
     "23-golden-spiral",
     "24-midnight-rain",
+    "25-holo-tunnel",
+    "26-orbital-rings",
+    "27-acid-kaleidoscope",
+    "28-aurora-waves",
+    "29-crt-lissajous",
+    "30-stained-cathedral",
+    "31-magnetic-torus",
+    "32-coral-caustics",
 };
 const preset_sources: [preset_names.len][]const u8 = sources: {
     var sources: [preset_names.len][]const u8 = undefined;
@@ -104,7 +112,7 @@ test "presets: every bundled preset parses and splices cleanly" {
     }
 
     // The modular sum covers every combination in any three domains, and every
-    // preset in each domain, in 24^3 = 13,824 cases rather than 331,776.
+    // preset in each domain, in 32^3 = 32,768 cases rather than 1,048,576.
     for (&parsed, 0..) |*motion, m| {
         for (&parsed, 0..) |*overlays, o| {
             for (&parsed, 0..) |*warp, w| {
@@ -202,6 +210,7 @@ test "starter overlay equations use numbered projectM keys and variables" {
         try testing.expect(equations.contains("shape_0_per_frame"));
         try testing.expect(equations.contains("wave_0_per_frame"));
     }
+    try testing.expectEqual(@as(usize, 32), preset_names.len);
     for (preset_sources[6..]) |source| {
         try testing.expect(std.mem.indexOf(u8, source, "SPDX-License-Identifier: GPL-3.0-only") != null);
         try testing.expect(std.mem.indexOf(u8, source, "\nwave_0_per_frame1=a =") != null);

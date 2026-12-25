@@ -2,6 +2,7 @@
 const std = @import("std");
 const posix = std.posix;
 const helper = @import("helper.zig");
+const beat_clock = @import("beat_clock.zig");
 pub const Source = enum { desktop, mic };
 const rate = 48000;
 const max_frames = rate;
@@ -19,7 +20,12 @@ pub const Chunks = struct {
     }
 };
 
-pub const Frame = struct { pcm: []const f32, energy: f32 };
+pub const Frame = struct {
+    pcm: []const f32,
+    energy: f32,
+    beat_clock_weight: f32 = 0,
+    beat_clock_mix: f32 = 0,
+};
 
 const Envelope = struct {
     value: f32 = 0,
@@ -44,6 +50,8 @@ pub const Input = struct {
     child: ?helper.Child = null,
     clear_pending: bool = false,
     beat: bool = false,
+    clock: ?beat_clock.Receiver = null,
+    clock_was_active: bool = false,
     sample: u64 = 0,
     remainder: u32 = 0,
     pcm: [max_frames * 2]f32 = undefined,
@@ -59,9 +67,21 @@ pub const Input = struct {
         };
     }
 
-    pub fn deinit(self: *Input) void {
+    pub fn startBeatClock(self: *Input, port: u16) !void {
+        self.clock = try beat_clock.Receiver.init(port);
+        std.log.info("PAPERBEAT/1 beat clock listening on 127.0.0.1:{d}", .{port});
+    }
+
+    fn stopCapture(self: *Input) void {
         if (self.child) |*child| child.deinit();
         self.child = null;
+        self.carry_len = 0;
+    }
+
+    pub fn deinit(self: *Input) void {
+        self.stopCapture();
+        if (self.clock) |clock| clock.deinit();
+        self.clock = null;
     }
 
     pub fn pollfds(self: *const Input) [2]posix.pollfd {
@@ -86,7 +106,7 @@ pub const Input = struct {
 
     fn captureEnded(self: *Input) void {
         std.log.warn("PipeWire capture stopped; continuing without audio", .{});
-        self.deinit();
+        self.stopCapture();
         self.clear_pending = true;
     }
 
@@ -96,11 +116,16 @@ pub const Input = struct {
         return self.pcm[0 .. rate / 10 * 2];
     }
 
+    fn nextFrameCount(self: *Input, fps: u32) usize {
+        self.remainder += rate;
+        const count = self.remainder / fps;
+        self.remainder %= fps;
+        return count;
+    }
+
     pub fn read(self: *Input, fps: u32) []const f32 {
         if (self.beat) {
-            self.remainder += rate;
-            const count = self.remainder / fps;
-            self.remainder %= fps;
+            const count = self.nextFrameCount(fps);
             for (0..count) |i| {
                 self.pcm[2 * i ..][0..2].* = beatFrame(self.sample);
                 self.sample += 1;
@@ -135,10 +160,56 @@ pub const Input = struct {
         return self.pcm[0..out];
     }
 
+    fn readWithClock(self: *Input, fps: u32, clock_sample: beat_clock.Sample, clock_active: bool) []const f32 {
+        if (self.beat) return self.read(fps);
+        if (self.child != null) {
+            const live = self.read(fps);
+            if (self.child != null) {
+                if (clock_active and live.len > 0) {
+                    beat_clock.synthesize(self.pcm[0..live.len], clock_sample, rate, true);
+                    self.clock_was_active = true;
+                } else if (!clock_active) {
+                    self.clock_was_active = false;
+                }
+                return live;
+            }
+            // PipeWire capture just ended; if the beat clock is locked, keep
+            // driving projectM smoothly instead of emitting a silence gap.
+            if (!clock_active) return live;
+        }
+        if (clock_active) {
+            self.clear_pending = false;
+            self.clock_was_active = true;
+            const count = self.nextFrameCount(fps);
+            beat_clock.synthesize(self.pcm[0 .. 2 * count], clock_sample, rate, false);
+            return self.pcm[0 .. 2 * count];
+        }
+        if (self.clock_was_active) {
+            self.clock_was_active = false;
+            self.clear_pending = true;
+        }
+        if (self.clear_pending) return self.silence();
+        return &.{};
+    }
+
     pub fn frame(self: *Input, fps: u32, now: u64) Frame {
-        const pcm = self.read(fps);
-        if (!self.beat and self.child == null) self.envelope = .{};
-        return .{ .pcm = pcm, .energy = self.envelope.update(pcm, now, fps) };
+        const clock_sample: beat_clock.Sample = if (self.clock) |*clock| clock.sampleNow() catch |err| blk: {
+            std.log.warn("beat clock read failed ({s}); continuing", .{@errorName(err)});
+            break :blk .{};
+        } else .{};
+        const clock_active = clock_sample.playing and clock_sample.weight > 0;
+        const pcm = self.readWithClock(fps, clock_sample, clock_active);
+        if (!self.beat and self.child == null and !clock_active) self.envelope = .{};
+        const live_energy = self.envelope.update(pcm, now, fps);
+        if (clock_active) {
+            return .{
+                .pcm = pcm,
+                .energy = @max(live_energy, clock_sample.energy * clock_sample.weight),
+                .beat_clock_weight = clock_sample.weight,
+                .beat_clock_mix = clock_sample.crossfade,
+            };
+        }
+        return .{ .pcm = pcm, .energy = live_energy };
     }
 };
 
@@ -255,4 +326,82 @@ test "PCM energy attacks, releases to exact silence, and is driven by the test b
     var min_energy = kick;
     for (1..12) |i| min_energy = @min(min_energy, beat.frame(24, i * std.time.ns_per_s / 24).energy);
     try std.testing.expect(min_energy < kick * 0.6);
+}
+
+test "beat clock input synthesizes PCM and crossfade without PipeWire and clears on stop" {
+    var input: Input = .{};
+    try input.startBeatClock(0);
+    defer input.deinit();
+    try std.testing.expect(input.child == null);
+    const idle = input.frame(60, 0);
+    try std.testing.expectEqual(@as(usize, 0), idle.pcm.len);
+    try std.testing.expectEqual(@as(f32, 0), idle.beat_clock_weight);
+
+    var addr: std.net.Address = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(std.net.Address);
+    try posix.getsockname(input.clock.?.fd, &addr.any, &addr_len);
+    const sender = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, posix.IPPROTO.UDP);
+    defer posix.close(sender);
+    try posix.connect(sender, &addr.any, addr_len);
+
+    _ = try posix.send(sender, "PAPERBEAT/1 120 64 4 1 0 test", 0);
+    var fds = [_]posix.pollfd{.{ .fd = input.clock.?.fd, .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try posix.poll(&fds, 1000));
+    const active = input.frame(60, 16 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(usize, rate / 60 * 2), active.pcm.len);
+    try std.testing.expectEqual(@as(f32, 1), active.beat_clock_weight);
+    try std.testing.expect(active.beat_clock_mix > 0.4 and active.energy > 0.3);
+
+    _ = try posix.send(sender, "PAPERBEAT/1 120 64 4 0 0 test", 0);
+    try std.testing.expectEqual(@as(usize, 1), try posix.poll(&fds, 1000));
+    const stopped = input.frame(60, 32 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(f32, 0), stopped.beat_clock_weight);
+    try std.testing.expect(stopped.pcm.len > 0);
+    for (stopped.pcm) |s| try std.testing.expectEqual(@as(f32, 0), s);
+    try std.testing.expectEqual(@as(usize, 0), input.frame(60, 48 * std.time.ns_per_ms).pcm.len);
+}
+
+test "PipeWire capture teardown keeps beat clock socket open and synthesizing" {
+    var input: Input = .{};
+    try input.startBeatClock(0);
+    defer input.deinit();
+
+    var addr: std.net.Address = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(std.net.Address);
+    try posix.getsockname(input.clock.?.fd, &addr.any, &addr_len);
+    const sender = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, posix.IPPROTO.UDP);
+    defer posix.close(sender);
+    try posix.connect(sender, &addr.any, addr_len);
+
+    // Attach a capture pipe whose writer has closed so read() hits EOF and tears down capture.
+    const pipe1 = try posix.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    posix.close(pipe1[1]);
+    input.child = .{ .pid = -1, .stdout = pipe1[0], .pidfd = -1, .status = 0 };
+
+    _ = try posix.send(sender, "PAPERBEAT/1 120 64 4 1 0 test", 0);
+    var fds = [_]posix.pollfd{.{ .fd = input.clock.?.fd, .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try posix.poll(&fds, 1000));
+
+    const after_eof = input.frame(60, 16 * std.time.ns_per_ms);
+    try std.testing.expect(input.child == null);
+    try std.testing.expect(input.clock != null);
+    try std.testing.expectEqual(@as(usize, rate / 60 * 2), after_eof.pcm.len);
+    try std.testing.expectEqual(@as(f32, 1), after_eof.beat_clock_weight);
+    try std.testing.expect(after_eof.beat_clock_mix > 0.4);
+
+    // Also verify checkChild() teardown preserves the open UDP socket for subsequent ticks.
+    const pipe2 = try posix.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    posix.close(pipe2[1]);
+    input.child = .{ .pid = -1, .stdout = pipe2[0], .pidfd = -1, .status = 0 };
+    input.checkChild(posix.POLL.HUP);
+    try std.testing.expect(input.child == null);
+    try std.testing.expect(input.clock != null);
+
+    _ = try posix.send(sender, "PAPERBEAT/1 128 80 4 1 0 test", 0);
+    try std.testing.expectEqual(@as(usize, 1), try posix.poll(&fds, 1000));
+    const after_tick = input.frame(60, 32 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(usize, rate / 60 * 2), after_tick.pcm.len);
+    try std.testing.expectEqual(@as(f32, 1), after_tick.beat_clock_weight);
+    try std.testing.expectEqual(@as(f64, 128), input.clock.?.oscillator.anchor.?.bpm);
+    try std.testing.expectEqual(@as(f64, 80), input.clock.?.oscillator.anchor.?.beat);
 }

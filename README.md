@@ -10,6 +10,8 @@ GPL-3.0-only.
 nix build .
 ./result/bin/paperdrop --test-beat
 ./result/bin/paperdrop --output DP-1 --screensaver --dismiss-on-input --audio
+./result/bin/paperdrop --beat-clock --bundled-preset 25-holo-tunnel.milk \
+  --deck-b-bundled 26-orbital-rings.milk --blend-mode beat-crossfade
 ./result/bin/paperdrop --list-bundled-presets
 ./result/bin/paperdrop --bundled-preset 10-aurora-warp.milk \
   --deck-b-bundled 07-kaleido-lotus.milk --blend-mode screen \
@@ -39,7 +41,18 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   be resolved or goes away, the visualizer continues without audio, never with
   a fallback microphone. To record the default source, explicitly opt in with
   `--audio --audio-source mic`.
-- The 24 bundled starters are original GPL-3.0-only presets. Paperdrop looks
+- `--beat-clock [PORT]` opens a loopback-only UDP receiver on `127.0.0.1`
+  (default port `41920`, valid ports `1024..65535`) for `PAPERBEAT/1` transport
+  clock packets (`PAPERBEAT/1 <bpm> <beat_pos> <quantum> <playing:0|1> <ts_ns> [source]`
+  or the matching JSON object `{"v":1,"bpm":...,"beat":...,"quantum":...,"playing":true,"ts_ns":...}`).
+  While locked, it synthesizes phase-locked low-end kick/beat PCM bursts for
+  libprojectM and drives dual-deck `beat-crossfade` on exact bar and beat
+  downbeats without opening PipeWire when `--audio` is omitted, or blends
+  cleanly with live capture when `--audio` is also active. If packets stop for
+  two seconds, the clock fades smoothly over 250 ms back to silence or live
+  audio. `--beat-clock` cannot be combined with `--render-frames`,
+  `--test-beat`, or `--export-mashup`.
+- The 32 bundled starters are original GPL-3.0-only presets. Paperdrop looks
   in `PAPERDROP_PRESETS_DIR` if set, otherwise in `../share/paperdrop/presets`
   relative to the executable, then in `./presets`. `--list-bundled-presets`
   must be used alone. It prints the selectable `.milk` basenames in sorted
@@ -62,8 +75,9 @@ not require a display. Its defaults are 1280×720 and 30 frames at 60 FPS.
   rejects directories, symlinks, and special files.
 - Blend weight defaults to 0.5 with Deck B, otherwise 0. In `radial-split`,
   Deck A is inside a circle that shrinks as weight moves toward Deck B.
-  `beat-crossfade` uses PCM energy to animate the mix, and uses the weight
-  alone when silent. `spiral-wipe` sweeps an animated spiral across the frame.
+  `beat-crossfade` uses PCM energy to animate the mix, locks to exact bar and
+  beat downbeats when `--beat-clock` is active, and uses the weight alone when
+  silent. `spiral-wipe` sweeps an animated spiral across the frame.
   Use `--mirror horizontal|vertical|quad` to fold the image across one or both
   axes and `--bloom 0..1` to add glow around highlights. Use `--vignette 0..1`
   to darken the edges and `--chromatic 0..1` for beat-sensitive color separation.

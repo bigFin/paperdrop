@@ -113,9 +113,10 @@ fn run(opts: cli.Options, status: *live.Status) !void {
     const library = try pm.Library.load(arena.allocator(), opts);
     defer library.deinit();
     var input: Audio = .{ .beat = opts.test_beat };
-    if (opts.render_frames) return renderFrames(opts, library, &input, status.signal);
-    if (opts.preview_live) return preview(opts, library, &input, status.signal);
     defer input.deinit();
+    if (opts.render_frames) return renderFrames(opts, library, &input, status.signal);
+    if (opts.beat_clock) |port| try input.startBeatClock(port);
+    if (opts.preview_live) return preview(opts, library, &input, status.signal);
     if (opts.audio) {
         // A launcher can inherit SIG_IGN or SA_NOCLDWAIT across process
         // setup. Paperdrop owns and waits for both capture helpers itself.
@@ -164,7 +165,7 @@ fn still(opts: cli.Options, path: [:0]const u8, library: pm.Library, input: *Aud
         while (true) {
             const capture = input.pollfds();
             var fds = [_]posix.pollfd{ .{ .fd = signal, .events = posix.POLL.IN, .revents = 0 }, capture[0], capture[1] };
-            const timeout: i32 = if (opts.audio) @intCast((elapsed -| timer.read() + 999999) / 1000000) else 0;
+            const timeout: i32 = if (opts.audio or opts.beat_clock != null) @intCast((elapsed -| timer.read() + 999999) / 1000000) else 0;
             _ = try posix.poll(&fds, input.limitWait(timeout));
             if (fds[0].revents != 0) return;
             input.checkChild(fds[1].revents);
@@ -323,6 +324,7 @@ test {
     _ = @import("mashup.zig");
     _ = @import("cli.zig");
     _ = @import("audio.zig");
+    _ = @import("beat_clock.zig");
     _ = @import("effects.zig");
     _ = @import("live.zig");
     _ = @import("control.zig");

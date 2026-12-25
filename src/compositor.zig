@@ -211,7 +211,7 @@ fn attach(program: u32, kind: u32, source: [*:0]const u8) !void {
 }
 
 const Pipeline = struct {
-    const uniforms = .{ "deckA", "deckB", "dual", "mode", "weight", "sectors", "aspect", "hue", "saturation", "brightness", "bloom", "mirror", "uAudioEnergy", "uTime", "pixelSize", "uVignette", "uChromatic" };
+    const uniforms = .{ "deckA", "deckB", "dual", "mode", "weight", "sectors", "aspect", "hue", "saturation", "brightness", "bloom", "mirror", "uAudioEnergy", "uTime", "pixelSize", "uVignette", "uChromatic", "uBeatClockWeight", "uBeatClockMix" };
     program: u32,
     vao: u32 = 0,
     loc: [uniforms.len]i32 = undefined,
@@ -247,7 +247,7 @@ const Pipeline = struct {
         c.glDeleteProgram(self.program);
     }
 
-    fn draw(self: Pipeline, size: Size, dual: bool, fx: effects.Settings, energy: f32, time: f32) void {
+    fn draw(self: Pipeline, size: Size, dual: bool, fx: effects.Settings, audio: AudioFrame, time: f32) void {
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
         state(size);
         c.glUseProgram(self.program);
@@ -272,11 +272,13 @@ const Pipeline = struct {
         c.glUniform1f(self.loc[9], fx.brightness);
         c.glUniform1f(self.loc[10], fx.bloom);
         c.glUniform1i(self.loc[11], @intFromEnum(fx.mirror));
-        c.glUniform1f(self.loc[12], energy);
+        c.glUniform1f(self.loc[12], audio.energy);
         c.glUniform1f(self.loc[13], time);
         c.glUniform2f(self.loc[14], 1 / w, 1 / h);
         c.glUniform1f(self.loc[15], fx.vignette);
         c.glUniform1f(self.loc[16], fx.chromatic);
+        c.glUniform1f(self.loc[17], audio.beat_clock_weight);
+        c.glUniform1f(self.loc[18], audio.beat_clock_mix);
         c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
         c.glActiveTexture(c.GL_TEXTURE0);
     }
@@ -446,7 +448,7 @@ pub const Scene = struct {
         self.a.feed(b, audio.pcm);
         try self.pipeline.a.capture(self.a, size);
         if (b) |deck| try self.pipeline.b.capture(deck, size);
-        self.pipeline.draw(size, b != null, self.opts.fx, audio.energy, time);
+        self.pipeline.draw(size, b != null, self.opts.fx, audio, time);
         const err = c.glGetError();
         if (err != c.GL_NO_ERROR) {
             std.log.err("OpenGL frame failed (0x{x})", .{err});

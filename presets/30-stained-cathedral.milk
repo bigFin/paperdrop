@@ -1,0 +1,78 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: gothic stained-glass rose window with leaded mullions and sunbeams.
+
+[preset00]
+preset_name=30-stained-cathedral
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.964
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.72
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.62
+fWarpScale=1.20
+fZoomExponent=1.0
+zoom=1.010
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.042
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.98
+wavecode_0_g=0.72
+wavecode_0_b=0.26
+shapecode_0_enabled=1
+shapecode_0_sides=16
+shapecode_0_additive=1
+shapecode_0_rad=0.08
+shapecode_0_r=0.92
+shapecode_0_g=0.22
+shapecode_0_b=0.34
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.14 + 0.21*min(bass_att,2);
+wave_0_per_point1=t = sample*6.283185; x = 0.5 + (0.28+0.04*value1)*cos(t); y = 0.5 + (0.28+0.04*value2)*sin(t);
+shape_0_per_frame1=x = 0.5; y = 0.5; rad = 0.065 + 0.035*min(mid_att,2); a = 0.22;
+per_frame_1=zoom = 1.010 + 0.014*min(bass_att,2);
+per_frame_2=rot = 0.003*sin(time*0.36);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  ret = GetMain(uv - p*(0.012 + 0.010*saturate(bass_att)));
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.48;
+comp_5=`  float glow = saturate(bass_att*0.52 + mid_att*0.28);
+comp_6=`  float r = length(p);
+comp_7=`  float a = atan2(p.y, p.x + 0.00001);
+comp_8=`  float spoke = abs(sin(6.0*a + 0.25*sin(t)));
+comp_9=`  float arch = abs(sin(12.0*r - 0.35*cos(12.0*a) - t*0.6));
+comp_10=`  float lead = smoothstep(0.055, 0.13, spoke)*smoothstep(0.07, 0.16, arch);
+comp_11=`  float paneId = floor((a + 3.1415926)/0.5235987) + floor(r*8.0)*3.0;
+comp_12=`  float hueMix = frac(paneId*0.381966 + 0.05*sin(t));
+comp_13=`  float3 ruby = float3(0.92,0.16,0.28);
+comp_14=`  float3 cobalt = float3(0.16,0.42,0.96);
+comp_15=`  float3 amber = float3(0.98,0.74,0.22);
+comp_16=`  float3 glass = hueMix < 0.33 ? lerp(ruby, amber, hueMix*3.0) : (hueMix < 0.66 ? lerp(amber, cobalt, (hueMix-0.33)*3.0) : lerp(cobalt, ruby, (hueMix-0.66)*3.0));
+comp_17=`  float rosette = smoothstep(0.56, 0.44, r);
+comp_18=`  float beams = pow(0.5 + 0.5*cos(12.0*a - t*0.5), 4.0)*exp(-1.5*r);
+comp_19=`  float3 col = float3(0.032,0.022,0.048) + glass*lead*(0.38 + 0.62*rosette)*(0.68 + 0.44*glow);
+comp_20=`  col += float3(1.0,0.86,0.52)*(beams*0.42 + exp(-13.0*r)*0.82);
+comp_21=`  ret = col + GetMain(uv)*0.16;
+comp_22=`}

@@ -23,7 +23,7 @@ from helper_lifecycle import check_helpers, children, state, wait_for
 binary, evidence = map(lambda x: Path(x).resolve(), sys.argv[1:3])
 evidence.mkdir(parents=True, exist_ok=False)
 presets = sorted(Path("presets").glob("*.milk"))
-assert len(presets) == 24, presets
+assert len(presets) == 32, presets
 width, height = 640, 360
 blend_modes = ("mix", "add", "screen", "multiply", "difference", "luma-key", "wipe",
                "radial-split", "beat-crossfade", "spiral-wipe")

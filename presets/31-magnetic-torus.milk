@@ -1,0 +1,76 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: helical magnetic flux lines around a coral and cyan plasma torus.
+
+[preset00]
+preset_name=31-magnetic-torus
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.961
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.67
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.88
+fWarpScale=1.32
+fZoomExponent=1.0
+zoom=1.014
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.058
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=1.0
+wavecode_0_g=0.44
+wavecode_0_b=0.28
+shapecode_0_enabled=1
+shapecode_0_sides=36
+shapecode_0_additive=1
+shapecode_0_rad=0.075
+shapecode_0_r=0.18
+shapecode_0_g=0.86
+shapecode_0_b=0.98
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.15 + 0.24*min(bass_att,2);
+wave_0_per_point1=t = sample*6.283185; x = 0.5 + (0.27+0.05*cos(4*t+time)+0.04*value1)*cos(t); y = 0.5 + (0.27+0.05*cos(4*t+time)+0.04*value2)*sin(t);
+shape_0_per_frame1=x = 0.5; y = 0.5; rad = 0.062 + 0.036*min(treb_att,2); a = 0.21;
+per_frame_1=zoom = 1.014 + 0.017*min(bass_att,2);
+per_frame_2=rot = 0.007*cos(time*0.58);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  float r = length(p);
+warp_5=`  ret = GetMain(uv - p*(0.016*(r - 0.24)) + float2(p.y,-p.x)*(0.018 + 0.010*saturate(bass_att)));
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.92;
+comp_5=`  float surge = saturate(bass_att*0.56 + mid_att*0.26);
+comp_6=`  float r = length(p);
+comp_7=`  float a = atan2(p.y, p.x + 0.00001);
+comp_8=`  float major = 0.29 + 0.03*sin(t*0.7);
+comp_9=`  float tube = r - major;
+comp_10=`  float shell = exp(-22.0*tube*tube);
+comp_11=`  float twist = atan2(tube, 0.11) * 2.0 + a*5.0 - t*2.8;
+comp_12=`  float coils = pow(0.5 + 0.5*cos(twist*3.0), 8.0);
+comp_13=`  float field = pow(0.5 + 0.5*cos(10.0*a - 24.0*tube + t*1.9), 10.0)*exp(-5.0*abs(tube));
+comp_14=`  float3 coral = float3(1.0,0.38,0.22);
+comp_15=`  float3 cyan = float3(0.12,0.88,1.0);
+comp_16=`  float3 col = float3(0.028,0.022,0.078) + lerp(coral, cyan, 0.5 + 0.5*sin(a*2.0 + t))*shell*(0.52 + 0.58*coils)*(0.78 + 0.42*surge);
+comp_17=`  col += cyan*field*(0.55 + 0.45*surge) + float3(1.0,0.78,0.52)*exp(-18.0*r)*0.65;
+comp_18=`  ret = col + GetMain(uv)*0.17;
+comp_19=`}

@@ -17,6 +17,8 @@ uniform float uVignette;
 uniform float uChromatic;
 uniform int mirror;
 uniform float uAudioEnergy;
+uniform float uBeatClockWeight;
+uniform float uBeatClockMix;
 uniform float uTime;
 uniform vec2 pixelSize;
 const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
@@ -43,7 +45,8 @@ vec3 blend(vec3 a, vec3 b, vec2 st) {
     // In silence the knob is the crossfade, including at its endpoints.
     if (mode == 8) {
         float swing = 0.5 - 0.5 * cos(tau * 1.7 * uTime);
-        return mix(a, b, mix(weight, swing, smoothstep(0.0, 0.7, uAudioEnergy)));
+        float audioMix = mix(weight, swing, smoothstep(0.0, 0.7, uAudioEnergy));
+        return mix(a, b, mix(audioMix, uBeatClockMix, uBeatClockWeight));
     }
     if (weight == 0.0) return a;
     if (mode == 1) return a + weight * b;

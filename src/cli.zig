@@ -4,6 +4,7 @@ const eq = std.mem.eql;
 const effects = @import("effects.zig");
 const bounded = effects.bounded;
 const audio = @import("audio.zig");
+const beat_clock = @import("beat_clock.zig");
 
 pub const usage =
     \\paperdrop [--output NAME] [--fps 1..240] [--screensaver [--dismiss-on-input]]
@@ -15,10 +16,10 @@ pub const usage =
     \\  [--blend-weight 0..1] [--kaleidoscope 1|2|4|6] [--hue-shift DEGREES]
     \\  [--bloom 0..1] [--vignette 0..1] [--chromatic 0..1] [--mirror off|horizontal|vertical|quad]
     \\  [--saturation 0..2] [--brightness 0..2] [--beat-sensitivity FLOAT]
-    \\  [--audio [--audio-source desktop|mic] | --test-beat]
+    \\  [--audio [--audio-source desktop|mic] | --test-beat] [--beat-clock [PORT]]
     \\  [--status-fd FD [--live-control] | --export-still-png PATH [--width PX] [--height PX] [--frames N]]
     \\paperdrop --export-mashup PATH (--mashup MOTION,OVERLAYS,WARP,COMP | --mashup-dir DIR [--mashup-seed U64] | --mashup-seed U64)
-    \\paperdrop --preview-live [preset and compositor options] [--width PX] [--height PX] [--fps 1..60] [--frames N] [--test-beat]
+    \\paperdrop --preview-live [preset and compositor options] [--width PX] [--height PX] [--fps 1..60] [--frames N] [--test-beat | --beat-clock [PORT]]
     \\  Live preview writes top-down RGBA8 to stdout (default 384x216 at 24 fps); no audio capture.
     \\paperdrop --render-frames WxH [preset and compositor options] [--fps 1..240]
     \\  [--audio-wav PATH | --test-beat] [--duration SECONDS] [--raw-rgba]
@@ -26,6 +27,7 @@ pub const usage =
     \\paperdrop --list-bundled-presets
     \\paperdrop --help | --version
     \\Bundled selectors take .milk basenames. A seed without DIR uses bundled presets.
+    \\--beat-clock receives PAPERBEAT/1 UDP packets on 127.0.0.1 (default 41920, ports 1024..65535).
     \\--list-bundled-presets must be used alone. It lists basenames without rendering.
     \\
 ;
@@ -46,6 +48,7 @@ pub const Options = struct {
     audio: bool = false,
     audio_source: audio.Source = .desktop,
     test_beat: bool = false,
+    beat_clock: ?u16 = null,
     output: ?[]const u8 = null,
     fps: u32 = 60,
     screensaver: bool = false,
@@ -88,6 +91,19 @@ pub const Options = struct {
                     @field(opts, field) = true;
                     continue :args_loop;
                 }
+            }
+            if (eq(u8, key, "--beat-clock")) {
+                if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "--")) {
+                    i += 1;
+                    opts.beat_clock = try parseBeatClockPort(args[i]);
+                } else {
+                    opts.beat_clock = beat_clock.default_port;
+                }
+                continue :args_loop;
+            }
+            if (std.mem.startsWith(u8, key, "--beat-clock=")) {
+                opts.beat_clock = try parseBeatClockPort(key["--beat-clock=".len..]);
+                continue :args_loop;
             }
             i += 1;
             if (i == args.len or args[i].len == 0) return error.MissingValue;
@@ -185,20 +201,20 @@ pub const Options = struct {
         if (opts.mashup_seed != null and opts.mashup_dir == null) selections += 1;
         if (selections > 1 or (opts.deck_b != null and opts.deck_b_bundled != null)) return error.ConflictingPresetOptions;
         if (opts.render_frames) {
-            if (opts.audio or source_set or opts.status_fd != null or opts.live_control or opts.output != null or
+            if (opts.audio or source_set or opts.beat_clock != null or opts.status_fd != null or opts.live_control or opts.output != null or
                 opts.screensaver or opts.dismiss or opts.still != null or opts.export_mashup != null or opts.preview_live or
                 width != null or height != null or opts.frames != null or (opts.audio_wav != null and opts.test_beat)) return error.ConflictingRenderOptions;
             if (opts.audio_wav == null and opts.duration == null) return error.RenderDurationRequired;
             width = render_size.?[0];
             height = render_size.?[1];
         } else if (opts.audio_wav != null or opts.duration != null or opts.raw_rgba) return error.RenderModeRequired;
-        if ((opts.audio and opts.test_beat) or (source_set and !opts.audio)) return error.ConflictingAudioOptions;
+        if ((opts.audio and opts.test_beat) or (opts.beat_clock != null and opts.test_beat) or (source_set and !opts.audio)) return error.ConflictingAudioOptions;
         if (opts.dismiss and !opts.screensaver) return error.DismissRequiresScreensaver;
         if (opts.live_control and opts.status_fd == null) return error.LiveControlRequiresStatusFd;
         const wayland_options = opts.status_fd != null or opts.output != null or opts.screensaver;
         if (opts.still != null and wayland_options) return error.ConflictingExportOptions;
         if (opts.export_mashup != null) {
-            if (wayland_options or opts.still != null or opts.preview_live or opts.audio) return error.ConflictingExportOptions;
+            if (wayland_options or opts.still != null or opts.preview_live or opts.audio or opts.beat_clock != null) return error.ConflictingExportOptions;
             if (opts.mashup == null and opts.mashup_dir == null and opts.mashup_seed == null) return error.MashupSourceRequired;
         }
         if (opts.preview_live and (wayland_options or opts.still != null or opts.audio)) return error.ConflictingPreviewOptions;
@@ -225,6 +241,14 @@ fn positive(comptime T: type, s: []const u8, max: T) !T {
     const n = try std.fmt.parseInt(T, s, 10);
     if (n < 1 or n > max) return error.OutOfRange;
     return n;
+}
+
+fn parseBeatClockPort(value: []const u8) !u16 {
+    if (value.len == 0) return error.InvalidBeatClockPort;
+    for (value) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidBeatClockPort;
+    const port = std.fmt.parseInt(u16, value, 10) catch return error.InvalidBeatClockPort;
+    if (port < 1024) return error.InvalidBeatClockPort;
+    return port;
 }
 
 test "CLI chooses silent defaults and enables blend weight only with a second deck" {
@@ -421,4 +445,32 @@ test "CLI rejects offline renderer conflicts in both argument orders" {
     }
     try std.testing.expectError(error.ConflictingListOptions, Options.parse(&(wav ++ [_][]const u8{"--list-bundled-presets"})));
     try std.testing.expectError(error.RenderModeRequired, Options.parse(&.{"--raw-rgba"}));
+}
+
+test "CLI accepts optional --beat-clock ports and rejects invalid ports or offline conflicts" {
+    try std.testing.expectEqual(@as(?u16, 41920), (try Options.parse(&.{"--beat-clock"})).beat_clock);
+    const with_audio = try Options.parse(&.{ "--beat-clock", "--audio" });
+    try std.testing.expect(with_audio.audio and with_audio.beat_clock.? == 41920);
+    try std.testing.expectEqual(@as(?u16, 1024), (try Options.parse(&.{ "--beat-clock", "1024" })).beat_clock);
+    try std.testing.expectEqual(@as(?u16, 65535), (try Options.parse(&.{"--beat-clock=65535"})).beat_clock);
+    const preview = try Options.parse(&.{ "--preview-live", "--beat-clock", "42000" });
+    try std.testing.expect(preview.preview_live and !preview.audio and preview.beat_clock.? == 42000);
+    for ([_][]const []const u8{
+        &.{ "--beat-clock", "0" },
+        &.{ "--beat-clock", "1023" },
+        &.{ "--beat-clock", "65536" },
+        &.{ "--beat-clock", "-1" },
+        &.{ "--beat-clock", "41_920" },
+        &.{ "--beat-clock", "abc" },
+        &.{"--beat-clock="},
+        &.{"--beat-clock=80"},
+        &.{"--beat-clock=65536"},
+    }) |bad| try std.testing.expectError(error.InvalidBeatClockPort, Options.parse(bad));
+    const render_args = [_][]const u8{ "--render-frames", "320x180", "--duration", "1" };
+    const clock_args = [_][]const u8{"--beat-clock"};
+    try std.testing.expectError(error.ConflictingRenderOptions, Options.parse(&(render_args ++ clock_args)));
+    try std.testing.expectError(error.ConflictingRenderOptions, Options.parse(&(clock_args ++ render_args)));
+    try std.testing.expectError(error.ConflictingAudioOptions, Options.parse(&.{ "--beat-clock", "--test-beat" }));
+    try std.testing.expectError(error.ConflictingExportOptions, Options.parse(&.{ "--beat-clock", "--export-mashup", "out.milk", "--mashup-seed", "1" }));
+    try std.testing.expectError(error.ConflictingListOptions, Options.parse(&.{ "--beat-clock", "--list-bundled-presets" }));
 }

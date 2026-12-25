@@ -1,0 +1,75 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=3
+PSVERSION_WARP=3
+PSVERSION_COMP=3
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Paperdrop preset: iridescent holographic hexagonal tunnel with depth rings.
+
+[preset00]
+preset_name=25-holo-tunnel
+fRating=3.0
+fGammaAdj=1.0
+fDecay=0.962
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nVideoEchoOrientation=0
+nWaveMode=3
+fWaveAlpha=0.0
+fWaveScale=1.0
+fWaveSmoothing=0.68
+bAdditiveWaves=1
+bTexWrap=0
+bDarkenCenter=0
+fWarpAnimSpeed=0.92
+fWarpScale=1.35
+fZoomExponent=1.0
+zoom=1.018
+rot=0.0
+cx=0.5
+cy=0.5
+warp=0.062
+sx=1.0
+sy=1.0
+wavecode_0_enabled=1
+wavecode_0_samples=256
+wavecode_0_bAdditive=1
+wavecode_0_r=0.28
+wavecode_0_g=0.94
+wavecode_0_b=0.98
+shapecode_0_enabled=1
+shapecode_0_sides=6
+shapecode_0_additive=1
+shapecode_0_rad=0.09
+shapecode_0_r=0.88
+shapecode_0_g=0.34
+shapecode_0_b=0.96
+shapecode_0_a2=0.0
+wave_0_per_frame1=a = 0.16 + 0.24*min(treb_att,2);
+wave_0_per_point1=t = sample*6.283185+time*0.5; x = 0.5 + (0.21+0.045*value1)*cos(t); y = 0.5 + (0.21+0.045*value2)*sin(t);
+shape_0_per_frame1=x = 0.5; y = 0.5; rad = 0.075 + 0.042*min(bass_att,2); a = 0.22;
+per_frame_1=zoom = 1.018 + 0.022*min(bass_att,2);
+per_frame_2=rot = 0.008*sin(time*0.53);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`  float2 p = uv - 0.5;
+warp_4=`  ret = GetMain(uv - p*(0.022 + 0.015*saturate(bass_att)) + float2(p.y,-p.x)*0.011);
+warp_5=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`  float2 p = (uv - 0.5)*aspect.xy/min(aspect.x,aspect.y);
+comp_4=`  float t = time*0.95;
+comp_5=`  float kick = saturate(bass_att*0.58 + mid_att*0.24);
+comp_6=`  float a = atan2(p.y, p.x + 0.00001);
+comp_7=`  float hexA = frac(a/1.0471975 + 0.5) - 0.5;
+comp_8=`  float hexR = length(p)/max(0.55, cos(hexA*1.0471975));
+comp_9=`  float depth = 1.45/(hexR + 0.085) - t*2.4;
+comp_10=`  float rings = pow(0.5 + 0.5*cos(depth*6.283185), 9.0);
+comp_11=`  float ribs = pow(0.5 + 0.5*cos(6.0*a + 0.8*sin(depth*1.2)), 14.0);
+comp_12=`  float shimmer = 0.5 + 0.5*sin(depth*2.2 + 3.0*a - t);
+comp_13=`  float3 holo = lerp(float3(0.08,0.88,0.96), float3(0.92,0.22,0.86), shimmer);
+comp_14=`  holo = lerp(holo, float3(0.98,0.84,0.34), pow(0.5 + 0.5*cos(depth*3.1 - a), 6.0)*0.45);
+comp_15=`  float fade = saturate(hexR*2.2)*exp(-0.55*hexR);
+comp_16=`  float3 col = float3(0.025,0.020,0.068) + holo*(rings*(0.65 + 0.45*kick) + ribs*0.52)*fade;
+comp_17=`  col += float3(0.74,0.95,1.0)*exp(-14.0*hexR)*(0.75 + 0.4*kick);
+comp_18=`  ret = col + GetMain(uv)*0.18;
+comp_19=`}
